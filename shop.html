@@ -1267,9 +1267,9 @@ async function bootstrapApp() {
       if (!session) { showHqLogin(); return; }
       var hqCheck = await supabaseClient.from("hq_staff").select("auth_user_id").eq("auth_user_id", session.user.id).maybeSingle();
       if (hqCheck.error || !hqCheck.data) {
-        var diag = "본사 관리자 권한이 없는 계정입니다. (로그인 이메일: " + session.user.email + " / 계정 ID: " + session.user.id + (hqCheck.error ? " / 오류: " + hqCheck.error.message : " / hq_staff 표에서 이 ID를 찾지 못했습니다") + ")";
+        console.error("본사 권한 확인 실패", { email: session.user.email, id: session.user.id, error: hqCheck.error });
         await supabaseClient.auth.signOut();
-        showHqLogin(diag);
+        showHqLogin("로그인할 수 없는 계정입니다.");
         return;
       }
       document.querySelector(".shell").classList.remove("auth-pending");
