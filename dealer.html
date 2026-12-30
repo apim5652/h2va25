@@ -49,6 +49,7 @@ tbody tr:hover { background: #fafbfc; }
 .field label { font-size: 13px; color: var(--text-muted); }
 .field input, .field select, .field textarea { padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; min-width: 160px; font-family: inherit; }
 .field textarea { min-width: 320px; }
+.field input[type="radio"], .field input[type="checkbox"] { padding: 0; border: none; min-width: 0; width: 15px; height: 15px; vertical-align: middle; margin: 0 6px 0 0; }
 button, .btn { display: inline-block; background: var(--accent); color: #fff; border: none; padding: 6px 10px; border-radius: 5px; font-size: 13px; cursor: pointer; }
 button:hover { opacity: 0.9; }
 button.secondary { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent); font-weight: 600; }
@@ -2426,7 +2427,6 @@ function renderProductEdit(id) {
       '<div class="field"><label>정상가</label><input name="listPrice" type="number" value="' + p.listPrice + '" required></div>' +
       '<div class="field"><label>고객판매가(전 대리점 공통)</label><input name="sellingPrice" type="number" value="' + p.sellingPrice + '" required></div>' +
       '<div class="field"><label>현재 재고</label><input type="text" value="' + stockOf(p.id).toLocaleString("ko-KR") + '개" disabled></div>' +
-      '<div class="field"><label><input type="checkbox" name="soldOut" ' + (p.soldOut ? "checked" : "") + '> 전체 품절 처리</label></div>' +
     '</div>' +
     '<p class="hint">재고는 "재고 관리" 메뉴의 입고 등록으로만 변경됩니다.</p>' +
     renderSetItemsSection(type) +
@@ -2461,7 +2461,6 @@ function mountProductEdit(id) {
       return { productId: Number(pid), qty: setItemSelections[pid] };
     });
     p.name = fd.get("name"); p.listPrice = Number(fd.get("listPrice")); p.sellingPrice = Number(fd.get("sellingPrice"));
-    p.soldOut = !!fd.get("soldOut");
     p.images = productDraftImages.slice();
     p.description = document.getElementById("rte-editor").innerHTML;
     p.type = type;
