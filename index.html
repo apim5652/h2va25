@@ -267,6 +267,8 @@ body.font-scale-3 { zoom: 1.3; }
       <a href="#settlements" data-route="settlements">정산 관리</a>
       <a href="#notifications" data-route="notifications">공지 발송</a>
       <a href="#shop-settings" data-route="shop-settings">판매몰 배너 설정</a>
+      <a href="#staff" data-route="staff" class="owner-only-link" style="display:none;">직원 계정 관리</a>
+      <a href="#audit-log" data-route="audit-log" class="owner-only-link" style="display:none;">활동 기록</a>
     </nav>
     <div id="dealer-app-banner"></div>
     <div class="sidebar-footer">
@@ -422,8 +424,8 @@ function unmapFields(row, map) {
   return out;
 }
 var DEALER_MAP = { id: "id", code: "code", name: "name", contactName: "contact_name", phone: "phone", slug: "slug", loginEmail: "login_email", password: "password", active: "active" };
-var PRODUCT_MAP = { id: "id", code: "code", name: "name", listPrice: "list_price", sellingPrice: "selling_price", soldOut: "sold_out", description: "description", type: "type" };
-var STOCKLOT_MAP = { id: "id", productId: "product_id", qty: "qty", addedAt: "added_at", note: "note", type: "type" };
+var PRODUCT_MAP = { id: "id", code: "code", name: "name", listPrice: "list_price", sellingPrice: "selling_price", soldOut: "sold_out", description: "description", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
+var STOCKLOT_MAP = { id: "id", productId: "product_id", qty: "qty", addedAt: "added_at", note: "note", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
 var DEALERPRODUCTCOST_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", cost: "cost", effectiveFrom: "effective_from" };
 var DEALERPRODUCTSELECTION_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", visible: "visible" };
 var DEALERPRODUCTSOLDOUT_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", soldOutAt: "sold_out_at" };
@@ -601,6 +603,77 @@ function saveFontScale(level) {
 }
 
 var state = emptyState();
+
+// ───────────────────────── 직원 계정 / 메뉴 권한 / 감사 로그 ─────────────────────────
+// 로그인한 직원 정보(사장 여부, 허용된 메뉴 등). bootstrapApp()에서 로그인 성공 시 채워진다.
+var currentStaff = null; // { authUserId, email, name, isOwner, permissions: [] }
+// 사장이 직원에게 개별적으로 켜고 끌 수 있는 메뉴 목록(= 사이드바 data-route 값과 동일하게 맞춘다).
+// "직원 계정 관리"와 "활동 기록(감사 로그)"은 권한을 부여해도 직원에게 줄 수 없는 사장 전용 메뉴라 이 목록에 넣지 않는다.
+var MENU_ITEMS = [
+  { key: "dashboard", label: "대시보드" },
+  { key: "products", label: "상품 관리" },
+  { key: "inventory", label: "재고 관리" },
+  { key: "dealers", label: "대리점 관리" },
+  { key: "orders", label: "주문 관리" },
+  { key: "settlements", label: "정산 관리" },
+  { key: "notifications", label: "공지 발송" },
+  { key: "shop-settings", label: "판매몰 배너 설정" }
+];
+var MENU_PERMISSION_KEYS = MENU_ITEMS.map(function (m) { return m.key; });
+function menuLabel(key) {
+  var m = MENU_ITEMS.filter(function (x) { return x.key === key; })[0];
+  return m ? m.label : key;
+}
+function hasMenuPermission(key) {
+  if (!currentStaff) return true; // 이론상 로그인 전에는 이 화면에 도달하지 않는다.
+  if (currentStaff.isOwner) return true;
+  return (currentStaff.permissions || []).indexOf(key) !== -1;
+}
+// 직원 계정 관리 / 활동 기록은 체크박스로 권한을 줄 수 없는 사장 전용 메뉴.
+function isOwnerOnlyRoute(hash) {
+  return hash === "staff" || hash === "audit-log";
+}
+function renderNoPermission() {
+  return '<div class="page-header"><h2>접근 권한이 없습니다</h2></div>' +
+    '<div class="card">이 메뉴를 사용할 권한이 없습니다. 필요하시면 사장님(대표)께 권한 부여를 요청해 주세요.</div>';
+}
+// 로그인 직후 한 번 호출: 사이드바에서 권한 없는 메뉴와 사장 전용 메뉴를 숨긴다.
+function applyStaffMenuVisibility() {
+  document.querySelectorAll("#nav a[data-route]").forEach(function (a) {
+    var key = a.getAttribute("data-route");
+    if (MENU_PERMISSION_KEYS.indexOf(key) !== -1) {
+      a.style.display = hasMenuPermission(key) ? "" : "none";
+    }
+  });
+  document.querySelectorAll(".owner-only-link").forEach(function (a) {
+    a.style.display = (currentStaff && currentStaff.isOwner) ? "" : "none";
+  });
+}
+// 사장님(대표)이 볼 수 있는 "누가 무엇을 했는지" 기록. 삭제/복구/가격변경/정산실행 등
+// "되돌리기 어렵거나 민감한" 작업을 할 때마다 호출한다. 실패해도 화면 동작은 막지 않는다(기록은 최선 노력).
+function logAudit(action, targetType, targetId, targetLabel, detail) {
+  try {
+    supabaseClient.from("audit_logs").insert({
+      actor_auth_id: currentStaff ? currentStaff.authUserId : null,
+      actor_email: currentStaff ? currentStaff.email : null,
+      actor_name: currentStaff ? currentStaff.name : null,
+      action: action,
+      target_type: targetType || null,
+      target_id: targetId !== undefined && targetId !== null ? String(targetId) : null,
+      target_label: targetLabel || null,
+      detail: detail || null
+    }).then(function (res) {
+      if (res.error) console.error("감사 로그 기록 실패", action, res.error);
+    });
+  } catch (e) { console.error("감사 로그 기록 실패", action, e); }
+}
+// 소프트 삭제(휴지통) 적용 대상: 상품 / 재고 Lot. deletedAt이 있으면 "휴지통"에 있는 것으로 취급하고
+// 화면에는(목록/선택 등) 보이지 않지만, 과거 주문·이력에서는 여전히 이름을 찾아 보여줄 수 있도록 실제로는 지우지 않는다.
+function activeProducts() { return state.products.filter(function (p) { return !p.deletedAt; }); }
+function deletedProducts() { return state.products.filter(function (p) { return !!p.deletedAt; }); }
+function activeStockLots() { return state.stockLots.filter(function (l) { return !l.deletedAt; }); }
+function deletedStockLots() { return state.stockLots.filter(function (l) { return !!l.deletedAt; }); }
+
 var orderFilter = { dealerId: "", orderType: "", status: "", dateFrom: todayStr(), dateTo: todayStr() };
 var settlementView = null; // 정산 배치 실행 결과를 재렌더링 후에도 유지하기 위한 임시 상태(저장하지 않음)
 var settlementHistoryFilterDealerId = ""; // "정산 내역" 표를 대리점별로 걸러보기 위한 필터(저장하지 않음)
@@ -684,12 +757,12 @@ function productById(id) { return state.products.find(function (p) { return p.id
 
 // 현재 재고는 입고 Lot들의 합계로 계산한다(직접 수정하지 않고, 재고 관리 메뉴의 입고 등록으로만 늘어남)
 function stockOf(productId) {
-  return state.stockLots
+  return activeStockLots()
     .filter(function (l) { return l.productId === productId; })
     .reduce(function (sum, l) { return sum + l.qty; }, 0);
 }
 function lotsForProduct(productId) {
-  return state.stockLots
+  return activeStockLots()
     .filter(function (l) { return l.productId === productId; })
     .slice()
     .sort(function (a, b) { return b.addedAt < a.addedAt ? -1 : (b.addedAt > a.addedAt ? 1 : b.id - a.id); });
@@ -800,19 +873,23 @@ function renderLotHistory() {
     var sign = l.qty > 0 ? "+" : ""; // 음수는 toLocaleString이 자체적으로 "-"를 붙여줌
     var typeLabel = LOT_TYPE_LABEL[l.type] || "입고";
     var typeBadge = l.type === "ADJUST" ? '<span class="badge info">조정</span>' : '<span class="badge muted">입고</span>';
-    return '<tr>' +
+    var isDeleted = !!l.deletedAt;
+    var actionCell = isDeleted
+      ? '<span class="badge warn">삭제됨</span> <button type="button" class="restore-lot secondary" data-id="' + l.id + '">복구</button>'
+      : '<button type="button" class="delete-lot secondary" data-id="' + l.id + '">삭제</button>';
+    return '<tr' + (isDeleted ? ' style="opacity:0.55;"' : '') + '>' +
       '<td>' + esc(l.addedAt) + '</td>' +
       '<td>' + (p ? esc(p.code) + ' ' + esc(p.name) : "-") + '</td>' +
       '<td>' + typeBadge + '</td>' +
       '<td>' + sign + l.qty.toLocaleString("ko-KR") + '</td>' +
       '<td>' + esc(l.note || "") + '</td>' +
-      '<td><button class="delete-lot secondary" data-id="' + l.id + '">삭제</button></td>' +
+      '<td>' + actionCell + '</td>' +
     '</tr>';
   }).join("") || '<tr><td colspan="6" style="color:#6b7280;">입고/조정 이력이 없습니다.</td></tr>';
   return '<table><thead><tr><th>일자</th><th>상품</th><th>구분</th><th>수량</th><th>메모(사유)</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
 }
 function productOptionsHtml() {
-  return state.products.map(function (p) {
+  return activeProducts().map(function (p) {
     return '<option value="' + p.id + '">' + esc(p.code) + ' ' + esc(p.name) + '</option>';
   }).join("");
 }
@@ -841,7 +918,7 @@ function renderPllUploadCard() {
     previewHtml = '<p class="portal-error">' + esc(pllParseError) + '</p>';
   } else if (pllParsedRows) {
     var rows = pllParsedRows.map(function (r) {
-      var p = state.products.find(function (x) { return x.code.toLowerCase() === r.code.toLowerCase(); });
+      var p = activeProducts().find(function (x) { return x.code.toLowerCase() === r.code.toLowerCase(); });
       if (!p) {
         return '<tr><td>' + esc(r.code) + '</td><td colspan="3" style="color:#dc2626;">일치하는 상품코드 없음(건너뜀)</td></tr>';
       }
@@ -911,7 +988,7 @@ function mountPllUploadCard() {
     var addedAt = pllUploadDate || todayStr();
     var fileLabel = pllFileName;
     pllParsedRows.forEach(function (r) {
-      var p = state.products.find(function (x) { return x.code.toLowerCase() === r.code.toLowerCase(); });
+      var p = activeProducts().find(function (x) { return x.code.toLowerCase() === r.code.toLowerCase(); });
       if (!p) return;
       var current = stockOf(p.id);
       var diff = r.qty - current;
@@ -934,7 +1011,7 @@ function mountPllUploadCard() {
 }
 
 function renderInventoryStatus() {
-  var summaryRows = state.products.map(function (p) {
+  var summaryRows = activeProducts().map(function (p) {
     var lots = lotsForProduct(p.id);
     var lastChanged = lots.length ? esc(lots[0].addedAt) : "-";
     return '<tr>' +
@@ -1038,8 +1115,26 @@ function wireLotDelete() {
   document.querySelectorAll(".delete-lot").forEach(function (btn) {
     btn.addEventListener("click", function () {
       var id = Number(btn.getAttribute("data-id"));
-      state.stockLots = state.stockLots.filter(function (l) { return l.id !== id; });
+      var l = state.stockLots.find(function (x) { return x.id === id; });
+      if (!l || !window.confirm("이 입고/조정 이력을 삭제하시겠습니까?\n삭제해도 \"휴지통\"에 남아 나중에 복구할 수 있습니다.")) return;
+      l.deletedAt = new Date().toISOString();
+      l.deletedBy = currentStaff ? currentStaff.authUserId : null;
       saveState();
+      var p = productById(l.productId);
+      logAudit("stocklot.delete", "stock_lots", l.id, (p ? p.name : "") + " " + (l.qty > 0 ? "+" : "") + l.qty, { note: l.note });
+      route();
+    });
+  });
+  document.querySelectorAll(".restore-lot").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = Number(btn.getAttribute("data-id"));
+      var l = state.stockLots.find(function (x) { return x.id === id; });
+      if (!l) return;
+      l.deletedAt = null;
+      l.deletedBy = null;
+      saveState();
+      var p = productById(l.productId);
+      logAudit("stocklot.restore", "stock_lots", l.id, (p ? p.name : "") + " " + (l.qty > 0 ? "+" : "") + l.qty, null);
       route();
     });
   });
@@ -1206,9 +1301,24 @@ function route() {
     a.classList.toggle("active", a.getAttribute("data-route") === navDataRoute);
   });
 
+  // 메뉴 권한 가드: 사장이 아닌 직원은 허락받은 메뉴만 볼 수 있다("직원 계정 관리"/"활동 기록"은 체크박스로도 줄 수 없는 사장 전용 메뉴).
+  if (currentStaff && !currentStaff.isOwner) {
+    if (isOwnerOnlyRoute(hash)) {
+      main.innerHTML = renderNoPermission();
+      if (hashChanged) window.scrollTo(0, 0);
+      return;
+    }
+    if (MENU_PERMISSION_KEYS.indexOf(navDataRoute) !== -1 && !hasMenuPermission(navDataRoute)) {
+      main.innerHTML = renderNoPermission();
+      if (hashChanged) window.scrollTo(0, 0);
+      return;
+    }
+  }
+
   if (hash === "products") { main.innerHTML = renderProducts(); mountProducts(); }
   else if (hash === "product-new") { main.innerHTML = renderProductNew(); mountProductNew(); }
   else if (hash === "product-manage") { main.innerHTML = renderProductManage(); mountProductManage(); }
+  else if (hash === "product-trash") { main.innerHTML = renderProductTrash(); mountProductTrash(); }
   else if (hash.match(/^product-\d+-edit$/)) { var pid = Number(hash.split("-")[1]); main.innerHTML = renderProductEdit(pid); mountProductEdit(pid); }
   else if (hash.match(/^product-\d+-preview$/)) { var ppid = Number(hash.split("-")[1]); main.innerHTML = renderProductPreview(ppid); mountProductPreview(); }
   else if (hash === "inventory") { main.innerHTML = renderInventoryStatus(); mountInventoryStatus(); }
@@ -1225,6 +1335,8 @@ function route() {
   else if (hash === "settlements") { main.innerHTML = renderSettlements(); mountSettlements(); }
   else if (hash === "notifications") { main.innerHTML = renderNotifications(); mountNotifications(); }
   else if (hash === "shop-settings") { main.innerHTML = renderShopSettings(); mountShopSettings(); }
+  else if (hash === "staff") { main.innerHTML = renderStaffManagement(); mountStaffManagement(); }
+  else if (hash === "audit-log") { main.innerHTML = renderAuditLog(); mountAuditLog(); }
   else { main.innerHTML = renderDashboard(); mountDashboard(); }
   if (hashChanged) window.scrollTo(0, 0);
 }
@@ -1270,13 +1382,23 @@ async function bootstrapApp() {
       var sessionRes = await supabaseClient.auth.getSession();
       var session = sessionRes.data && sessionRes.data.session;
       if (!session) { showHqLogin(); return; }
-      var hqCheck = await supabaseClient.from("hq_staff").select("auth_user_id").eq("auth_user_id", session.user.id).maybeSingle();
+      var hqCheck = await supabaseClient.from("hq_staff")
+        .select("auth_user_id, name, is_owner, permissions, active")
+        .eq("auth_user_id", session.user.id).eq("active", true).maybeSingle();
       if (hqCheck.error || !hqCheck.data) {
         console.error("본사 권한 확인 실패", { email: session.user.email, id: session.user.id, error: hqCheck.error });
         await supabaseClient.auth.signOut();
         showHqLogin("로그인할 수 없는 계정입니다.");
         return;
       }
+      currentStaff = {
+        authUserId: hqCheck.data.auth_user_id,
+        email: session.user.email,
+        name: hqCheck.data.name || session.user.email,
+        isOwner: !!hqCheck.data.is_owner,
+        permissions: hqCheck.data.permissions || []
+      };
+      applyStaffMenuVisibility();
       document.querySelector(".shell").classList.remove("auth-pending");
     }
     state = await loadStateFromSupabase();
@@ -1346,7 +1468,7 @@ function shopCartTotal(dealerId) {
 }
 // 이 대리점의 몰에서 실제로 판매 중인(선택됨 + 품절 아님) 상품 목록.
 function shopSellableProducts(dealerId) {
-  return state.products.filter(function (p) {
+  return activeProducts().filter(function (p) {
     var sel = state.dealerProductSelections.find(function (s) { return s.dealerId === dealerId && s.productId === p.id; });
     return sel && sel.visible && !isSoldOutForDealer(dealerId, p.id);
   });
@@ -1910,8 +2032,8 @@ function initFontScaleControl() {
 function renderDashboard() {
   var dealerCount = state.dealers.length;
   var activeDealerCount = state.dealers.filter(function (d) { return d.active; }).length;
-  var productCount = state.products.length;
-  var soldOutCount = state.products.filter(function (p) { return p.soldOut; }).length;
+  var productCount = activeProducts().length;
+  var soldOutCount = activeProducts().filter(function (p) { return p.soldOut; }).length;
   var pendingOrders = state.orders.filter(function (o) { return o.shippingStatus !== "DELIVERED"; }).length;
   var totalRevenue = state.orders.reduce(function (s, o) { return s + o.totalAmount; }, 0);
   var totalSettled = state.settlements.reduce(function (s, x) { return s + x.amount; }, 0);
@@ -2012,14 +2134,52 @@ function mountDashboard() {
 
 // ───────────────────────── 상품 관리 ─────────────────────────
 function renderProductTabs(current) {
+  var trashCount = deletedProducts().length;
   var tabs = [
     { hash: "products", label: "상품 목록" },
     { hash: "product-new", label: "상품 등록" },
-    { hash: "product-manage", label: "상품 관리" }
+    { hash: "product-manage", label: "상품 관리" },
+    { hash: "product-trash", label: "휴지통" + (trashCount ? " (" + trashCount + ")" : "") }
   ];
   return '<div class="subtabs">' + tabs.map(function (t) {
     return '<a href="#' + t.hash + '" class="' + (t.hash === current ? "active" : "") + '">' + esc(t.label) + '</a>';
   }).join("") + '</div>';
+}
+function renderProductTrash() {
+  var list = deletedProducts();
+  var rows = list.map(function (p) {
+    return '<tr>' +
+      '<td>' + productListThumbHtml(p) + '</td>' +
+      '<td>' + esc(p.code) + '</td>' +
+      '<td>' + esc(p.name) + (p.type === "SET" ? ' <span class="badge info">세트</span>' : '') + '</td>' +
+      '<td>' + won(p.listPrice) + '</td>' +
+      '<td>' + won(p.sellingPrice) + '</td>' +
+      '<td>' + (p.deletedAt ? fmtDate(p.deletedAt) : "-") + '</td>' +
+      '<td><button type="button" class="restore-product" data-id="' + p.id + '">복구</button></td>' +
+    '</tr>';
+  }).join("") || '<tr><td colspan="7" style="color:#6b7280;">휴지통이 비어 있습니다.</td></tr>';
+  return '' +
+    renderProductTabs("product-trash") +
+    '<ul class="header-notes subtab-notes">' +
+      '<li>삭제한 상품이 여기에 보관됩니다. "복구"를 누르면 상품 목록으로 다시 돌아갑니다(판매몰 노출 등 설정은 삭제 전 상태 그대로 복원됩니다).</li>' +
+    '</ul>' +
+    '<div class="card">' +
+    '<div class="table-wrap"><table><thead><tr><th>썸네일</th><th>코드</th><th>상품명</th><th>정상가</th><th>고객판매가</th><th>삭제일시</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '</div>';
+}
+function mountProductTrash() {
+  document.querySelectorAll(".restore-product").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = Number(btn.getAttribute("data-id"));
+      var p = productById(id);
+      if (!p) return;
+      p.deletedAt = null;
+      p.deletedBy = null;
+      saveState();
+      logAudit("product.restore", "products", p.id, p.code + " " + p.name, null);
+      route();
+    });
+  });
 }
 
 // 썸네일 업로드(최대 5장)와 상세 설명 리치 텍스트 편집기는 "상품 등록"과 "상품 수정"에서 공용으로 사용한다.
@@ -2170,10 +2330,11 @@ function productListThumbHtml(p) {
   '</div>';
 }
 function renderProducts() {
-  var rows = state.products.map(function (p, idx) {
+  var list = activeProducts();
+  var rows = list.map(function (p, idx) {
     var statusBadge = p.soldOut ? '<span class="badge warn">품절(전체)</span>'
       : (dealerSoldOutEntriesFor(p.id).length ? '<span class="badge warn">일부 대리점 품절</span>' : '<span class="badge ok">판매중</span>');
-    var isFirst = idx === 0, isLast = idx === state.products.length - 1;
+    var isFirst = idx === 0, isLast = idx === list.length - 1;
     return '<tr>' +
       '<td>' + productListThumbHtml(p) + '</td>' +
       '<td>' + esc(p.code) + '</td>' +
@@ -2201,7 +2362,7 @@ function renderProducts() {
       '<li>품절 설정은 "상품 관리" 탭에서 진행</li>' +
       '<li>▲▼ 버튼으로 목록 순서를 바꿀 수 있습니다. 이 순서가 고객용 판매몰의 상품 진열 순서에도 그대로 반영됩니다.</li>' +
       '<li>"미리보기"를 누르면 상품 등록 시 입력한 썸네일·상세 설명이 실제 판매몰 상품페이지와 같은 모습으로 보입니다(대리점 판매 설정 여부와 무관하게 항상 볼 수 있습니다)</li>' +
-      '<li>삭제한 상품은 되돌릴 수 없습니다. 이미 발생한 주문 내역에는 "(삭제된 상품)"으로 표시됩니다.</li>' +
+      '<li>삭제한 상품은 "휴지통"으로 이동하며, "휴지통" 탭에서 복구할 수 있습니다. 이미 발생한 주문 내역의 상품명은 삭제 후에도 그대로 유지됩니다.</li>' +
     '</ul>' +
     '<div class="card">' +
     '<div class="table-wrap"><table><thead><tr><th>썸네일</th><th>코드</th><th>상품명</th><th>정상가</th><th>고객판매가</th><th>재고</th><th>상태</th><th>순서</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
@@ -2245,22 +2406,27 @@ function mountProducts() {
       var usedInOrders = state.orders.some(function (o) {
         return o.items.some(function (it) { return it.productId === id; });
       });
-      var warnMsg = "정말 \"" + p.name + "\" 상품을 삭제하시겠습니까?\n삭제 후에는 되돌릴 수 없습니다.";
-      if (usedInOrders) warnMsg += "\n\n이미 이 상품으로 발생한 주문이 있습니다. 삭제해도 기존 주문 내역은 유지되며, 상품명 자리에는 \"(삭제된 상품)\"으로 표시됩니다.";
+      var warnMsg = "정말 \"" + p.name + "\" 상품을 삭제하시겠습니까?\n삭제해도 \"휴지통\" 탭에서 나중에 복구할 수 있습니다.";
+      if (usedInOrders) warnMsg += "\n\n이미 이 상품으로 발생한 주문이 있습니다. 삭제해도 기존 주문 내역은 그대로 유지됩니다.";
       if (!window.confirm(warnMsg)) return;
-      state.products = state.products.filter(function (x) { return x.id !== id; });
+      p.deletedAt = new Date().toISOString();
+      p.deletedBy = currentStaff ? currentStaff.authUserId : null;
       saveState();
+      logAudit("product.delete", "products", p.id, p.code + " " + p.name, { listPrice: p.listPrice, sellingPrice: p.sellingPrice });
       route();
     });
   });
   function moveProduct(id, dir) {
-    var idx = state.products.findIndex(function (x) { return x.id === id; });
+    var list = activeProducts();
+    var idx = list.findIndex(function (x) { return x.id === id; });
     if (idx < 0) return;
     var swapIdx = dir === "up" ? idx - 1 : idx + 1;
-    if (swapIdx < 0 || swapIdx >= state.products.length) return;
-    var tmp = state.products[idx];
-    state.products[idx] = state.products[swapIdx];
-    state.products[swapIdx] = tmp;
+    if (swapIdx < 0 || swapIdx >= list.length) return;
+    var realIdxA = state.products.findIndex(function (x) { return x.id === list[idx].id; });
+    var realIdxB = state.products.findIndex(function (x) { return x.id === list[swapIdx].id; });
+    var tmp = state.products[realIdxA];
+    state.products[realIdxA] = state.products[realIdxB];
+    state.products[realIdxB] = tmp;
     saveState();
     route();
   }
@@ -2278,7 +2444,7 @@ var setItemSearch = "";
 var setItemExcludeId = null; // 수정 화면에서는 본인 상품을 선택 목록에서 제외
 function renderSetItemChecklist() {
   var q = setItemSearch.trim().toLowerCase();
-  var list = state.products.filter(function (p) {
+  var list = activeProducts().filter(function (p) {
     if (p.type === "SET") return false; // 세트 상품은 다른 세트의 구성품이 될 수 없음(중첩 방지)
     if (setItemExcludeId && p.id === setItemExcludeId) return false;
     if (!q) return true;
@@ -2464,12 +2630,20 @@ function mountProductEdit(id) {
     var setItems = Object.keys(setItemSelections).map(function (pid) {
       return { productId: Number(pid), qty: setItemSelections[pid] };
     });
-    p.name = fd.get("name"); p.listPrice = Number(fd.get("listPrice")); p.sellingPrice = Number(fd.get("sellingPrice"));
+    var oldListPrice = p.listPrice, oldSellingPrice = p.sellingPrice;
+    var newListPrice = Number(fd.get("listPrice")), newSellingPrice = Number(fd.get("sellingPrice"));
+    p.name = fd.get("name"); p.listPrice = newListPrice; p.sellingPrice = newSellingPrice;
     p.images = productDraftImages.slice();
     p.description = document.getElementById("rte-editor").innerHTML;
     p.type = type;
     p.setItems = type === "SET" ? setItems : [];
     saveState();
+    if (oldListPrice !== newListPrice || oldSellingPrice !== newSellingPrice) {
+      logAudit("product.price_change", "products", p.id, p.code + " " + p.name, {
+        before: { listPrice: oldListPrice, sellingPrice: oldSellingPrice },
+        after: { listPrice: newListPrice, sellingPrice: newSellingPrice }
+      });
+    }
     location.hash = "#products";
   });
 }
@@ -2491,11 +2665,11 @@ function renderDealerChecklist() {
 function renderProductManage() {
   pmSelectedDealers = {};
   pmDealerSearch = "";
-  var productOptions = state.products.map(function (p) {
+  var productOptions = activeProducts().map(function (p) {
     return '<option value="' + p.id + '">' + esc(p.code) + ' ' + esc(p.name) + '</option>';
   }).join("");
 
-  var globalSoldOut = state.products.filter(function (p) { return p.soldOut; });
+  var globalSoldOut = activeProducts().filter(function (p) { return p.soldOut; });
   var globalRows = globalSoldOut.map(function (p) {
     return '<tr><td>' + esc(p.code) + ' ' + esc(p.name) + '</td><td><span class="badge warn">전체 품절</span></td><td><button class="release-global-soldout secondary" data-pid="' + p.id + '">해제</button></td></tr>';
   }).join("") || '<tr><td colspan="3" style="color:#6b7280;">전체 품절 처리된 상품이 없습니다.</td></tr>';
@@ -2816,7 +2990,7 @@ function renderDealerSettings(id) {
     return '<option value="' + dl.id + '" ' + (dl.id === dealerSettingsSelectedId ? "selected" : "") + '>' + esc(dl.code) + ' ' + esc(dl.name) + '</option>';
   }).join("");
 
-  var rows = state.products.map(function (p) {
+  var rows = activeProducts().map(function (p) {
     var sel = state.dealerProductSelections.find(function (s) { return s.dealerId === d.id && s.productId === p.id; });
     var cost = latestCostAny(d.id, p.id);
     var exposureBadge = (sel && sel.visible) ? '<span class="badge ok">선택됨</span>' : '<span class="badge muted">미선택</span>';
@@ -3175,7 +3349,7 @@ function renderPortalMall(dealerId) {
     location.hash = "#portal-login";
     return "";
   }
-  var rows = state.products.map(function (p) {
+  var rows = activeProducts().map(function (p) {
     var sel = state.dealerProductSelections.find(function (s) { return s.dealerId === d.id && s.productId === p.id; });
     var cost = latestCostAny(d.id, p.id);
     return '<tr>' +
@@ -3816,6 +3990,10 @@ function mountSettlements() {
     });
     settlementView = result;
     saveState();
+    var d2 = dealerId ? dealerById(Number(dealerId)) : null;
+    logAudit("settlement.batch_execute", "settlements", null, d2 ? d2.name : "전체 대리점", {
+      periodStart: periodStart, periodEnd: periodEnd, created: createdCount, updated: updatedCount
+    });
     route();
     var header = document.querySelector(".page-header");
     if (header) {
@@ -3864,6 +4042,8 @@ function mountSettlements() {
       s.status = "PAID";
       s.paidAt = new Date().toISOString();
       saveState();
+      var pd = dealerById(s.dealerId);
+      logAudit("settlement.mark_paid", "settlements", s.id, pd ? pd.name : "", { amount: s.amount, periodStart: s.periodStart, periodEnd: s.periodEnd });
       route();
     });
   });
@@ -4185,6 +4365,299 @@ function mountShopSettings() {
       showShopSettingsSavedBanner();
     });
   }
+}
+
+// ───────────────────────── 직원 계정 관리(사장 전용) ─────────────────────────
+// hq_staff는 다른 테이블과 달리 saveState()의 일괄 동기화 대상이 아니다(계정 생성은 Edge Function을 통해서만 가능).
+// 이 화면에 들어올 때마다 서버에서 최신 목록을 직접 불러온다.
+var hqStaffList = null; // null = 아직 불러오기 전
+var hqStaffLoading = false;
+var staffCreateFormOpen = false;
+var staffFormError = "";
+var staffPasswordResetTarget = null; // { authUserId, label }
+var staffPasswordResetError = "";
+var staffActionBusy = false;
+
+async function ensureHqStaffLoaded(force) {
+  if (hqStaffLoading) return;
+  if (hqStaffList !== null && !force) return;
+  hqStaffLoading = true;
+  var res = await supabaseClient.from("hq_staff")
+    .select("auth_user_id, email, name, is_owner, active, permissions, created_at")
+    .order("created_at", { ascending: true });
+  hqStaffLoading = false;
+  if (res.error) {
+    console.error("직원 목록 조회 실패", res.error);
+    hqStaffList = [];
+  } else {
+    hqStaffList = res.data || [];
+  }
+  route();
+}
+function renderStaffPasswordModal() {
+  if (!staffPasswordResetTarget) return "";
+  return '' +
+    '<div class="modal-overlay"><div class="modal-box" style="max-width:420px;">' +
+      '<h3 style="margin-top:0;">비밀번호 재설정 — ' + esc(staffPasswordResetTarget.label) + '</h3>' +
+      (staffPasswordResetError ? '<p style="color:var(--danger);">' + esc(staffPasswordResetError) + '</p>' : "") +
+      '<form id="staff-password-reset-form">' +
+        '<div class="field"><label>새 비밀번호</label><input type="text" name="newPassword" required minlength="8" placeholder="8자 이상"></div>' +
+        '<div style="margin-top:10px;display:flex;gap:8px;"><button type="submit">변경</button><button type="button" class="secondary" id="staff-password-reset-cancel">취소</button></div>' +
+      '</form>' +
+    '</div></div>';
+}
+function renderStaffManagement() {
+  if (hqStaffList === null) {
+    ensureHqStaffLoaded();
+    return '<div class="page-header"><h2>직원 계정 관리</h2></div><div class="card">불러오는 중입니다...</div>';
+  }
+  var rows = hqStaffList.map(function (s) {
+    var roleBadge = s.is_owner ? '<span class="badge info">사장(소유자)</span>' : '<span class="badge muted">직원</span>';
+    var statusBadge = s.active ? '<span class="badge ok">활성</span>' : '<span class="badge warn">비활성</span>';
+    var isSelf = currentStaff && currentStaff.authUserId === s.auth_user_id;
+    var permsCell;
+    if (s.is_owner) {
+      permsCell = '<span class="hint">전체 메뉴(제한할 수 없음)</span>';
+    } else {
+      permsCell = '<div>' + MENU_ITEMS.map(function (m) {
+        var checked = (s.permissions || []).indexOf(m.key) !== -1;
+        return '<label style="display:inline-flex;align-items:center;margin:0 12px 6px 0;white-space:nowrap;font-size:13px;">' +
+          '<input type="checkbox" class="staff-perm-chk" data-auth-id="' + s.auth_user_id + '" value="' + m.key + '" ' + (checked ? "checked" : "") + '> ' + esc(m.label) +
+          '</label>';
+      }).join("") + '</div>';
+    }
+    var actionsCell = s.is_owner ? '<span class="hint">-</span>' : (
+      '<button type="button" class="staff-save-perm secondary" data-auth-id="' + s.auth_user_id + '">권한 저장</button> ' +
+      '<button type="button" class="staff-reset-pw secondary" data-auth-id="' + s.auth_user_id + '" data-label="' + esc(s.name || s.email) + '">비밀번호 재설정</button> ' +
+      '<button type="button" class="staff-toggle-active secondary" data-auth-id="' + s.auth_user_id + '" data-active="' + (s.active ? "1" : "0") + '" data-label="' + esc(s.name || s.email) + '">' + (s.active ? "비활성화" : "활성화") + '</button>'
+    );
+    return '<tr' + (!s.active ? ' style="opacity:0.55;"' : '') + '>' +
+      '<td>' + esc(s.name || "-") + (isSelf ? ' <span class="hint">(나)</span>' : '') + '</td>' +
+      '<td>' + esc(s.email) + '</td>' +
+      '<td>' + roleBadge + '</td>' +
+      '<td>' + statusBadge + '</td>' +
+      '<td style="min-width:260px;">' + permsCell + '</td>' +
+      '<td style="white-space:nowrap;">' + actionsCell + '</td>' +
+    '</tr>';
+  }).join("") || '<tr><td colspan="6" style="color:#6b7280;">등록된 직원이 없습니다.</td></tr>';
+
+  var createForm = !staffCreateFormOpen ? "" : (
+    '<div class="card" style="margin-bottom:18px;">' +
+      '<h3 style="margin-top:0;">새 직원 계정 추가</h3>' +
+      (staffFormError ? '<p style="color:var(--danger);">' + esc(staffFormError) + '</p>' : "") +
+      '<form id="staff-create-form">' +
+        '<div class="form-row">' +
+          '<div class="field"><label>이름</label><input type="text" name="name" required></div>' +
+          '<div class="field"><label>로그인 이메일</label><input type="email" name="email" required></div>' +
+          '<div class="field"><label>비밀번호(직원에게 알려줄 값)</label><input type="text" name="password" required minlength="8" placeholder="8자 이상"></div>' +
+        '</div>' +
+        '<div class="field"><label>접근 가능한 메뉴</label><div>' +
+          MENU_ITEMS.map(function (m) {
+            return '<label style="display:inline-flex;align-items:center;margin:0 14px 8px 0;"><input type="checkbox" class="staff-create-perm-chk" value="' + m.key + '"> ' + esc(m.label) + '</label>';
+          }).join("") +
+        '</div></div>' +
+        '<div style="margin-top:10px;"><button type="submit">계정 생성</button> <button type="button" class="secondary" id="staff-create-cancel">취소</button></div>' +
+      '</form>' +
+    '</div>'
+  );
+
+  return '' +
+    '<div class="page-header"><h2>직원 계정 관리</h2><div class="hint">사장님만 볼 수 있는 화면입니다. 직원이 로그인할 이메일·비밀번호를 직접 정해서 계정을 만들고, 각 직원이 볼 수 있는 메뉴를 체크박스로 정할 수 있습니다.</div></div>' +
+    (staffCreateFormOpen ? "" : '<div style="margin-bottom:14px;"><button type="button" id="staff-create-open">+ 새 직원 추가</button></div>') +
+    createForm +
+    '<div class="card"><div class="table-wrap"><table><thead><tr><th>이름</th><th>이메일</th><th>구분</th><th>상태</th><th>접근 가능 메뉴</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div></div>' +
+    renderStaffPasswordModal();
+}
+function mountStaffManagement() {
+  var openBtn = document.getElementById("staff-create-open");
+  if (openBtn) openBtn.addEventListener("click", function () { staffCreateFormOpen = true; staffFormError = ""; route(); });
+  var cancelBtn = document.getElementById("staff-create-cancel");
+  if (cancelBtn) cancelBtn.addEventListener("click", function () { staffCreateFormOpen = false; staffFormError = ""; route(); });
+
+  var createForm = document.getElementById("staff-create-form");
+  if (createForm) {
+    createForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (staffActionBusy) return;
+      var fd = new FormData(createForm);
+      var name = (fd.get("name") || "").trim();
+      var email = (fd.get("email") || "").trim();
+      var password = fd.get("password") || "";
+      var permissions = Array.prototype.slice.call(createForm.querySelectorAll(".staff-create-perm-chk:checked")).map(function (c) { return c.value; });
+      if (!name || !email || !password) { staffFormError = "이름, 이메일, 비밀번호를 모두 입력해주세요."; route(); return; }
+      if (password.length < 8) { staffFormError = "비밀번호는 8자 이상이어야 합니다."; route(); return; }
+      staffActionBusy = true;
+      var submitBtn = createForm.querySelector('button[type="submit"]');
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "생성 중..."; }
+      supabaseClient.functions.invoke("create-staff", { body: { name: name, email: email, password: password, permissions: permissions } })
+        .then(function (res) {
+          staffActionBusy = false;
+          if (res.error || (res.data && res.data.error)) {
+            staffFormError = (res.data && res.data.error) || (res.error && res.error.message) || "계정 생성에 실패했습니다.";
+            route();
+            return;
+          }
+          staffCreateFormOpen = false;
+          staffFormError = "";
+          ensureHqStaffLoaded(true);
+        })
+        .catch(function (e) {
+          staffActionBusy = false;
+          staffFormError = "계정 생성 중 오류가 발생했습니다: " + (e && e.message ? e.message : e);
+          route();
+        });
+    });
+  }
+
+  document.querySelectorAll(".staff-save-perm").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (staffActionBusy) return;
+      var authId = btn.getAttribute("data-auth-id");
+      var checks = document.querySelectorAll('.staff-perm-chk[data-auth-id="' + authId + '"]:checked');
+      var permissions = Array.prototype.slice.call(checks).map(function (c) { return c.value; });
+      var s = hqStaffList.find(function (x) { return x.auth_user_id === authId; });
+      staffActionBusy = true;
+      supabaseClient.from("hq_staff").update({ permissions: permissions }).eq("auth_user_id", authId).then(function (res) {
+        staffActionBusy = false;
+        if (res.error) { alert("권한 저장 실패: " + res.error.message); return; }
+        logAudit("staff.permission_change", "hq_staff", authId, s ? (s.name || s.email) : authId, { permissions: permissions });
+        ensureHqStaffLoaded(true);
+      });
+    });
+  });
+
+  document.querySelectorAll(".staff-toggle-active").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (staffActionBusy) return;
+      var authId = btn.getAttribute("data-auth-id");
+      var label = btn.getAttribute("data-label");
+      var nextActive = btn.getAttribute("data-active") !== "1";
+      var msg = nextActive ? ("\"" + label + "\" 계정을 다시 활성화할까요? 다시 로그인할 수 있게 됩니다.") : ("\"" + label + "\" 계정을 비활성화할까요? 비활성화하면 더 이상 로그인할 수 없습니다(이미 로그인되어 있는 경우 즉시 끊기지는 않으니, 급한 경우 Supabase 대시보드에서 직접 계정을 정지해주세요).");
+      if (!window.confirm(msg)) return;
+      staffActionBusy = true;
+      supabaseClient.from("hq_staff").update({ active: nextActive }).eq("auth_user_id", authId).then(function (res) {
+        staffActionBusy = false;
+        if (res.error) { alert("상태 변경 실패: " + res.error.message); return; }
+        logAudit(nextActive ? "staff.activate" : "staff.deactivate", "hq_staff", authId, label, null);
+        ensureHqStaffLoaded(true);
+      });
+    });
+  });
+
+  document.querySelectorAll(".staff-reset-pw").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      staffPasswordResetTarget = { authUserId: btn.getAttribute("data-auth-id"), label: btn.getAttribute("data-label") };
+      staffPasswordResetError = "";
+      route();
+    });
+  });
+  var pwCancelBtn = document.getElementById("staff-password-reset-cancel");
+  if (pwCancelBtn) pwCancelBtn.addEventListener("click", function () { staffPasswordResetTarget = null; route(); });
+  var pwForm = document.getElementById("staff-password-reset-form");
+  if (pwForm) {
+    pwForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (staffActionBusy) return;
+      var fd = new FormData(pwForm);
+      var newPassword = fd.get("newPassword") || "";
+      if (newPassword.length < 8) { staffPasswordResetError = "비밀번호는 8자 이상이어야 합니다."; route(); return; }
+      staffActionBusy = true;
+      var submitBtn = pwForm.querySelector('button[type="submit"]');
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "변경 중..."; }
+      supabaseClient.functions.invoke("reset-staff-password", { body: { targetAuthId: staffPasswordResetTarget.authUserId, newPassword: newPassword, targetLabel: staffPasswordResetTarget.label } })
+        .then(function (res) {
+          staffActionBusy = false;
+          if (res.error || (res.data && res.data.error)) {
+            staffPasswordResetError = (res.data && res.data.error) || (res.error && res.error.message) || "비밀번호 변경에 실패했습니다.";
+            route();
+            return;
+          }
+          staffPasswordResetTarget = null;
+          staffPasswordResetError = "";
+          route();
+        })
+        .catch(function (e) {
+          staffActionBusy = false;
+          staffPasswordResetError = "비밀번호 변경 중 오류가 발생했습니다: " + (e && e.message ? e.message : e);
+          route();
+        });
+    });
+  }
+}
+
+// ───────────────────────── 활동 기록(감사 로그, 사장 전용) ─────────────────────────
+var AUDIT_ACTION_LABEL = {
+  "product.delete": "상품 삭제", "product.restore": "상품 복구", "product.price_change": "상품 가격 변경",
+  "stocklot.delete": "재고 이력 삭제", "stocklot.restore": "재고 이력 복구",
+  "settlement.batch_execute": "정산 배치 실행", "settlement.mark_paid": "정산 지급완료 처리",
+  "staff.create": "직원 계정 생성", "staff.permission_change": "직원 권한 변경",
+  "staff.activate": "직원 계정 활성화", "staff.deactivate": "직원 계정 비활성화", "staff.password_reset": "직원 비밀번호 재설정"
+};
+var auditLogEntries = null; // null = 아직 불러오기 전
+var auditLogLoading = false;
+var auditLogFilterAction = "";
+var auditLogFilterActor = "";
+
+async function ensureAuditLogLoaded(force) {
+  if (auditLogLoading) return;
+  if (auditLogEntries !== null && !force) return;
+  auditLogLoading = true;
+  var res = await supabaseClient.from("audit_logs").select("*").order("created_at", { ascending: false }).limit(300);
+  auditLogLoading = false;
+  if (res.error) {
+    console.error("활동 기록 조회 실패", res.error);
+    auditLogEntries = [];
+  } else {
+    auditLogEntries = res.data || [];
+  }
+  route();
+}
+function renderAuditLog() {
+  if (auditLogEntries === null) {
+    ensureAuditLogLoaded();
+    return '<div class="page-header"><h2>활동 기록</h2></div><div class="card">불러오는 중입니다...</div>';
+  }
+  var actors = [];
+  auditLogEntries.forEach(function (e) {
+    var label = e.actor_name || e.actor_email || "알 수 없음";
+    if (actors.indexOf(label) === -1) actors.push(label);
+  });
+  var list = auditLogEntries.filter(function (e) {
+    if (auditLogFilterActor && (e.actor_name || e.actor_email || "알 수 없음") !== auditLogFilterActor) return false;
+    if (auditLogFilterAction && e.action !== auditLogFilterAction) return false;
+    return true;
+  });
+  var actionKeys = Object.keys(AUDIT_ACTION_LABEL);
+  var rows = list.map(function (e) {
+    var label = AUDIT_ACTION_LABEL[e.action] || e.action;
+    return '<tr>' +
+      '<td style="white-space:nowrap;">' + fmtDate(e.created_at) + '</td>' +
+      '<td>' + esc(e.actor_name || e.actor_email || "알 수 없음") + '</td>' +
+      '<td>' + esc(label) + '</td>' +
+      '<td>' + esc(e.target_label || "-") + '</td>' +
+    '</tr>';
+  }).join("") || '<tr><td colspan="4" style="color:#6b7280;">기록이 없습니다.</td></tr>';
+
+  var actorOptions = '<option value="">전체 작업자</option>' + actors.map(function (a) {
+    return '<option value="' + esc(a) + '" ' + (a === auditLogFilterActor ? "selected" : "") + '>' + esc(a) + '</option>';
+  }).join("");
+  var actionOptions = '<option value="">전체 작업 종류</option>' + actionKeys.map(function (k) {
+    return '<option value="' + k + '" ' + (k === auditLogFilterAction ? "selected" : "") + '>' + esc(AUDIT_ACTION_LABEL[k]) + '</option>';
+  }).join("");
+
+  return '' +
+    '<div class="page-header"><h2>활동 기록</h2><div class="hint">사장님만 볼 수 있는 화면입니다. 직원이 상품/재고를 삭제·복구하거나, 가격을 바꾸거나, 정산을 실행·지급완료 처리하거나, 직원 계정을 만들고 권한을 바꾼 기록이 최근순으로 남습니다(최근 300건).</div></div>' +
+    '<div class="form-row" style="margin-bottom:14px;">' +
+      '<div class="field"><label>작업자</label><select id="audit-filter-actor">' + actorOptions + '</select></div>' +
+      '<div class="field"><label>작업 종류</label><select id="audit-filter-action">' + actionOptions + '</select></div>' +
+    '</div>' +
+    '<div class="card"><div class="table-wrap"><table><thead><tr><th>시각</th><th>작업자</th><th>작업 종류</th><th>대상</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+}
+function mountAuditLog() {
+  var actorSel = document.getElementById("audit-filter-actor");
+  if (actorSel) actorSel.addEventListener("change", function () { auditLogFilterActor = actorSel.value; route(); });
+  var actionSel = document.getElementById("audit-filter-action");
+  if (actionSel) actionSel.addEventListener("change", function () { auditLogFilterAction = actionSel.value; route(); });
 }
 </script>
 </body>
