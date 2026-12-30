@@ -2356,7 +2356,7 @@ function renderProductNew() {
     '<div class="form-row">' +
       '<div class="field"><label>상품코드</label><input name="code" placeholder="예: P005" required></div>' +
       '<div class="field"><label>상품명</label><input name="name" placeholder="예: 수소미스트" required></div>' +
-      '<div class="field"><label>정상가</label><input name="listPrice" type="number" required></div>' +
+      '<div class="field"><label>정상가</label><input name="listPrice" type="number"></div>' +
       '<div class="field"><label>고객판매가</label><input name="sellingPrice" type="number" required></div>' +
     '</div>' +
     renderSetItemsSection("SINGLE") +
@@ -2424,7 +2424,7 @@ function renderProductEdit(id) {
     '<p class="section-title">기본 정보</p>' +
     '<div class="form-row">' +
       '<div class="field"><label>상품명</label><input name="name" value="' + esc(p.name) + '" required></div>' +
-      '<div class="field"><label>정상가</label><input name="listPrice" type="number" value="' + p.listPrice + '" required></div>' +
+      '<div class="field"><label>정상가</label><input name="listPrice" type="number" value="' + p.listPrice + '"></div>' +
       '<div class="field"><label>고객판매가(전 대리점 공통)</label><input name="sellingPrice" type="number" value="' + p.sellingPrice + '" required></div>' +
       '<div class="field"><label>현재 재고</label><input type="text" value="' + stockOf(p.id).toLocaleString("ko-KR") + '개" disabled></div>' +
     '</div>' +
