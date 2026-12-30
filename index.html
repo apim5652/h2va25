@@ -26,7 +26,8 @@ a:hover { text-decoration: underline; }
 .sidebar nav a { color: #cbd2e0; padding: 6px 7px; border-radius: 5px; font-size: 13px; }
 .sidebar nav a:hover { background: #262c3a; text-decoration: none; }
 .sidebar nav a.active { background: var(--accent); color: #fff; }
-.main { flex: 1; padding: 36px 44px; max-width: 1180px; }
+.main-wrap { position: relative; flex: 1; max-width: 1180px; min-width: 0; }
+.main { padding: 36px 44px; width: 100%; }
 .page-header { margin-bottom: 28px; }
 .page-header h2 { margin: 0 0 6px; font-size: 22px; }
 .page-header p { margin: 0; color: var(--text-muted); font-size: 14px; }
@@ -186,7 +187,7 @@ button.danger { background: var(--danger); }
 .shop-track-step.done .shop-track-label { color: var(--shop-ink, #2a1414); font-weight: 700; }
 .shop-track-step:not(:last-child)::after { content: ""; position: absolute; top: 6px; left: 50%; width: 100%; height: 2px; background: #e4d7c2; z-index: 0; }
 .shop-track-step.done:not(:last-child)::after { background: var(--shop-red-bright, #b81d25); }
-.shell.shop-mode ~ .font-scale-control { display: none; }
+.shell.shop-mode .font-scale-control { display: none; }
 @media (max-width: 860px) {
   .shell.shop-mode .main { padding: 0 16px 40px; max-width: 100%; width: 100%; }
   .shop-hero-wrap { margin: 0 -16px 28px; }
@@ -204,8 +205,9 @@ button.danger { background: var(--danger); }
 .sidebar-footer { margin-top: auto; padding-top: 18px; }
 .sidebar-footer a { color: #9ca3af; font-size: 12px; }
 .shell.auth-pending .sidebar { display: none !important; }
+.shell.auth-pending .main-wrap { max-width: 100%; }
 .shell.auth-pending .main { display: flex; align-items: center; justify-content: center; min-height: 100vh; width: 100%; max-width: 100%; padding: 24px; box-sizing: border-box; }
-.shell.auth-pending ~ .font-scale-control { display: none; }
+.shell.auth-pending .font-scale-control { display: none; }
 .hq-login-box { width: 100%; max-width: 400px; padding: 40px; border: 1px solid var(--border); border-radius: 10px; box-sizing: border-box; }
 .hq-login-box h2 { margin-top: 0; font-size: 22px; }
 .hq-login-box .field { margin-bottom: 18px; }
@@ -213,13 +215,13 @@ button.danger { background: var(--danger); }
 .hq-login-box input { width: 100%; box-sizing: border-box; padding: 12px 14px; border: 1px solid var(--border); border-radius: 6px; font-size: 16px; }
 .hq-login-box .hq-login-error { color: var(--danger); font-size: 15px; margin-bottom: 16px; }
 .hq-login-box button { width: 100%; padding: 13px; font-size: 16px; }
-.font-scale-control { position: absolute; top: 14px; right: 18px; z-index: 500; display: flex; align-items: center; gap: 2px; background: #161a23; padding: 5px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.18); }
-.font-scale-control button { background: transparent; border: 1px solid #3a4150; color: #cbd2e0; width: 26px; height: 26px; border-radius: 5px; cursor: pointer; font-weight: 700; font-size: 14px; line-height: 1; }
-.font-scale-control button:hover { background: #262c3a; }
-.font-scale-control button:disabled { opacity: 0.35; cursor: default; }
+.font-scale-control { position: absolute; top: 14px; right: 18px; z-index: 500; display: inline-flex; align-items: center; gap: 4px; background: var(--panel); border: 1px solid var(--border); padding: 4px 5px; border-radius: 100px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+.font-scale-control button { appearance: none; background: none; border: none; cursor: pointer; color: var(--text-muted); width: 28px; height: 28px; border-radius: 50%; font-weight: 700; font-size: 15px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.font-scale-control button:hover:not(:disabled) { background: var(--bg); color: var(--text); }
+.font-scale-control button:disabled { opacity: 0.32; cursor: default; }
 .font-scale-control button:disabled:hover { background: transparent; }
-.font-scale-control .font-scale-label { color: #e5e7eb; font-weight: 700; font-size: 14px; width: 22px; text-align: center; user-select: none; }
-.shell.portal-mode ~ .font-scale-control { display: none; }
+.font-scale-control .font-scale-label { color: var(--text-muted); font-weight: 700; font-size: 14px; width: 22px; text-align: center; user-select: none; }
+.shell.portal-mode .font-scale-control { display: none; }
 body.font-scale-2 { zoom: 1.15; }
 body.font-scale-3 { zoom: 1.3; }
 
@@ -231,6 +233,7 @@ body.font-scale-3 { zoom: 1.3; }
   .sidebar nav { flex-direction: row; flex-wrap: wrap; flex-basis: 100%; gap: 4px; }
   .sidebar nav a { font-size: 13px; padding: 8px 10px; }
   .subtabs a { font-size: 13px; padding: 8px 10px; }
+  .main-wrap { max-width: 100%; width: 100%; }
   .main { padding: 20px 16px; max-width: 100%; width: 100%; }
   .page-header h2 { font-size: 19px; }
   .card { padding: 16px; margin-bottom: 18px; }
@@ -275,15 +278,17 @@ body.font-scale-3 { zoom: 1.3; }
     <h1>H2VA25 포털</h1>
     <nav id="portal-nav"></nav>
   </aside>
-  <main class="main" id="main"></main>
+  <div class="main-wrap">
+    <main class="main" id="main"></main>
+    <div class="font-scale-control" id="font-scale-control">
+      <button type="button" id="font-scale-dec">-</button>
+      <span class="font-scale-label">가</span>
+      <button type="button" id="font-scale-inc">+</button>
+    </div>
+  </div>
 </div>
 <div id="dealer-app-modal-root"></div>
 <div id="portal-notice-modal-root"></div>
-<div class="font-scale-control" id="font-scale-control">
-  <button type="button" id="font-scale-dec">-</button>
-  <span class="font-scale-label">가</span>
-  <button type="button" id="font-scale-inc">+</button>
-</div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script>
