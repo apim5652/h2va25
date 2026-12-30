@@ -203,13 +203,15 @@ button.danger { background: var(--danger); }
 .sidebar-footer { margin-top: auto; padding-top: 18px; }
 .sidebar-footer a { color: #9ca3af; font-size: 12px; }
 .shell.auth-pending .sidebar { display: none !important; }
-.hq-login-box { max-width: 360px; margin: 80px auto; padding: 32px; border: 1px solid var(--border); border-radius: 10px; }
-.hq-login-box h2 { margin-top: 0; }
-.hq-login-box .field { margin-bottom: 14px; }
-.hq-login-box label { display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 4px; }
-.hq-login-box input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid var(--border); border-radius: 6px; font-size: 14px; }
-.hq-login-box .hq-login-error { color: var(--danger); font-size: 13px; margin-bottom: 14px; }
-.hq-login-box button { width: 100%; padding: 10px; font-size: 14px; }
+.shell.auth-pending .main { display: flex; align-items: center; justify-content: center; min-height: 100vh; width: 100%; max-width: 100%; padding: 24px; box-sizing: border-box; }
+.shell.auth-pending ~ .font-scale-control { display: none; }
+.hq-login-box { width: 100%; max-width: 400px; padding: 40px; border: 1px solid var(--border); border-radius: 10px; box-sizing: border-box; }
+.hq-login-box h2 { margin-top: 0; font-size: 22px; }
+.hq-login-box .field { margin-bottom: 18px; }
+.hq-login-box label { display: block; font-size: 15px; color: var(--text-muted); margin-bottom: 6px; }
+.hq-login-box input { width: 100%; box-sizing: border-box; padding: 12px 14px; border: 1px solid var(--border); border-radius: 6px; font-size: 16px; }
+.hq-login-box .hq-login-error { color: var(--danger); font-size: 15px; margin-bottom: 16px; }
+.hq-login-box button { width: 100%; padding: 13px; font-size: 16px; }
 .font-scale-control { position: absolute; top: 14px; right: 18px; z-index: 500; display: flex; align-items: center; gap: 2px; background: #161a23; padding: 5px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.18); }
 .font-scale-control button { background: transparent; border: 1px solid #3a4150; color: #cbd2e0; width: 26px; height: 26px; border-radius: 5px; cursor: pointer; font-weight: 700; font-size: 14px; line-height: 1; }
 .font-scale-control button:hover { background: #262c3a; }
@@ -1264,8 +1266,9 @@ async function bootstrapApp() {
       if (!session) { showHqLogin(); return; }
       var hqCheck = await supabaseClient.from("hq_staff").select("auth_user_id").eq("auth_user_id", session.user.id).maybeSingle();
       if (hqCheck.error || !hqCheck.data) {
+        var diag = "본사 관리자 권한이 없는 계정입니다. (로그인 이메일: " + session.user.email + " / 계정 ID: " + session.user.id + (hqCheck.error ? " / 오류: " + hqCheck.error.message : " / hq_staff 표에서 이 ID를 찾지 못했습니다") + ")";
         await supabaseClient.auth.signOut();
-        showHqLogin("본사 관리자 권한이 없는 계정입니다.");
+        showHqLogin(diag);
         return;
       }
       document.querySelector(".shell").classList.remove("auth-pending");
