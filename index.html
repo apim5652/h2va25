@@ -4422,6 +4422,8 @@ var staffFormError = "";
 var staffPasswordResetTarget = null; // { authUserId, label }
 var staffPasswordResetError = "";
 var staffActionBusy = false;
+var ownerPasswordChangeOpen = false; // 대표자(사장) 본인 비밀번호 변경 모달
+var ownerPasswordChangeError = "";
 
 async function ensureHqStaffLoaded(force) {
   if (hqStaffLoading) return;
@@ -4451,6 +4453,20 @@ function renderStaffPasswordModal() {
       '</form>' +
     '</div></div>';
 }
+function renderOwnerPasswordModal() {
+  if (!ownerPasswordChangeOpen) return "";
+  return '' +
+    '<div class="modal-overlay"><div class="modal-box" style="max-width:420px;">' +
+      '<h3 style="margin-top:0;">내 비밀번호 변경</h3>' +
+      (ownerPasswordChangeError ? '<p style="color:var(--danger);">' + esc(ownerPasswordChangeError) + '</p>' : "") +
+      '<form id="owner-password-change-form">' +
+        '<div class="field"><label>현재 비밀번호</label><input type="password" name="currentPassword" required></div>' +
+        '<div class="field"><label>새 비밀번호</label><input type="password" name="newPassword" required minlength="8" placeholder="8자 이상"></div>' +
+        '<div class="field"><label>새 비밀번호 확인</label><input type="password" name="newPasswordConfirm" required minlength="8"></div>' +
+        '<div style="margin-top:10px;display:flex;gap:8px;"><button type="submit">변경</button><button type="button" class="secondary" id="owner-password-change-cancel">취소</button></div>' +
+      '</form>' +
+    '</div></div>';
+}
 function renderStaffManagement() {
   if (hqStaffList === null) {
     ensureHqStaffLoaded();
@@ -4471,7 +4487,9 @@ function renderStaffManagement() {
           '</label>';
       }).join("") + '</div>';
     }
-    var actionsCell = s.is_owner ? '<span class="hint">-</span>' : (
+    var actionsCell = s.is_owner ? (
+      isSelf ? '<button type="button" class="secondary" id="owner-password-change-open">내 비밀번호 변경</button>' : '<span class="hint">-</span>'
+    ) : (
       '<button type="button" class="staff-save-perm secondary" data-auth-id="' + s.auth_user_id + '">권한 저장</button> ' +
       '<button type="button" class="staff-reset-pw secondary" data-auth-id="' + s.auth_user_id + '" data-label="' + esc(s.name || s.email) + '">비밀번호 재설정</button> ' +
       '<button type="button" class="staff-toggle-active secondary" data-auth-id="' + s.auth_user_id + '" data-active="' + (s.active ? "1" : "0") + '" data-label="' + esc(s.name || s.email) + '">' + (s.active ? "비활성화" : "활성화") + '</button>'
@@ -4511,7 +4529,8 @@ function renderStaffManagement() {
     (staffCreateFormOpen ? "" : '<div style="margin-bottom:14px;"><button type="button" id="staff-create-open">+ 새 직원 추가</button></div>') +
     createForm +
     '<div class="card"><div class="table-wrap"><table><thead><tr><th>이름</th><th>이메일</th><th>구분</th><th>상태</th><th>접근 가능 메뉴</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div></div>' +
-    renderStaffPasswordModal();
+    renderStaffPasswordModal() +
+    renderOwnerPasswordModal();
 }
 function mountStaffManagement() {
   var openBtn = document.getElementById("staff-create-open");
@@ -4628,6 +4647,64 @@ function mountStaffManagement() {
         });
     });
   }
+
+  var ownerPwOpenBtn = document.getElementById("owner-password-change-open");
+  if (ownerPwOpenBtn) ownerPwOpenBtn.addEventListener("click", function () {
+    ownerPasswordChangeOpen = true;
+    ownerPasswordChangeError = "";
+    route();
+  });
+  var ownerPwCancelBtn = document.getElementById("owner-password-change-cancel");
+  if (ownerPwCancelBtn) ownerPwCancelBtn.addEventListener("click", function () {
+    ownerPasswordChangeOpen = false;
+    ownerPasswordChangeError = "";
+    route();
+  });
+  var ownerPwForm = document.getElementById("owner-password-change-form");
+  if (ownerPwForm) {
+    ownerPwForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (staffActionBusy) return;
+      var fd = new FormData(ownerPwForm);
+      var currentPassword = fd.get("currentPassword") || "";
+      var newPassword = fd.get("newPassword") || "";
+      var newPasswordConfirm = fd.get("newPasswordConfirm") || "";
+      if (!currentPassword) { ownerPasswordChangeError = "현재 비밀번호를 입력해주세요."; route(); return; }
+      if (newPassword.length < 8) { ownerPasswordChangeError = "새 비밀번호는 8자 이상이어야 합니다."; route(); return; }
+      if (newPassword !== newPasswordConfirm) { ownerPasswordChangeError = "새 비밀번호 확인이 일치하지 않습니다."; route(); return; }
+      staffActionBusy = true;
+      var submitBtn = ownerPwForm.querySelector('button[type="submit"]');
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "변경 중..."; }
+      // 비밀번호를 바꾸기 전에, 현재 비밀번호가 맞는지 재로그인 시도로 먼저 확인한다(세션이 열려 있다고 아무나 바꿀 수 없도록).
+      supabaseClient.auth.signInWithPassword({ email: currentStaff.email, password: currentPassword })
+        .then(function (verifyRes) {
+          if (verifyRes.error) {
+            staffActionBusy = false;
+            ownerPasswordChangeError = "현재 비밀번호가 올바르지 않습니다.";
+            route();
+            return;
+          }
+          return supabaseClient.auth.updateUser({ password: newPassword }).then(function (res) {
+            staffActionBusy = false;
+            if (res.error) {
+              ownerPasswordChangeError = "비밀번호 변경에 실패했습니다: " + res.error.message;
+              route();
+              return;
+            }
+            logAudit("owner.password_change", "hq_staff", currentStaff.authUserId, currentStaff.name || currentStaff.email, null);
+            ownerPasswordChangeOpen = false;
+            ownerPasswordChangeError = "";
+            alert("비밀번호가 변경되었습니다. 다음 로그인부터 새 비밀번호를 사용해주세요.");
+            route();
+          });
+        })
+        .catch(function (e) {
+          staffActionBusy = false;
+          ownerPasswordChangeError = "비밀번호 변경 중 오류가 발생했습니다: " + (e && e.message ? e.message : e);
+          route();
+        });
+    });
+  }
 }
 
 // ───────────────────────── 활동 기록(감사 로그, 사장 전용) ─────────────────────────
@@ -4636,7 +4713,8 @@ var AUDIT_ACTION_LABEL = {
   "stocklot.delete": "재고 이력 삭제", "stocklot.restore": "재고 이력 복구",
   "settlement.batch_execute": "정산 배치 실행", "settlement.mark_paid": "정산 지급완료 처리",
   "staff.create": "직원 계정 생성", "staff.permission_change": "직원 권한 변경",
-  "staff.activate": "직원 계정 활성화", "staff.deactivate": "직원 계정 비활성화", "staff.password_reset": "직원 비밀번호 재설정"
+  "staff.activate": "직원 계정 활성화", "staff.deactivate": "직원 계정 비활성화", "staff.password_reset": "직원 비밀번호 재설정",
+  "owner.password_change": "대표자 비밀번호 변경"
 };
 var auditLogEntries = null; // null = 아직 불러오기 전
 var auditLogLoading = false;
