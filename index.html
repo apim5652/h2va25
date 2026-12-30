@@ -202,6 +202,14 @@ button.danger { background: var(--danger); }
 .dealer-app-banner-link:hover { text-decoration: underline; }
 .sidebar-footer { margin-top: auto; padding-top: 18px; }
 .sidebar-footer a { color: #9ca3af; font-size: 12px; }
+.shell.auth-pending .sidebar { display: none !important; }
+.hq-login-box { max-width: 360px; margin: 80px auto; padding: 32px; border: 1px solid var(--border); border-radius: 10px; }
+.hq-login-box h2 { margin-top: 0; }
+.hq-login-box .field { margin-bottom: 14px; }
+.hq-login-box label { display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 4px; }
+.hq-login-box input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid var(--border); border-radius: 6px; font-size: 14px; }
+.hq-login-box .hq-login-error { color: var(--danger); font-size: 13px; margin-bottom: 14px; }
+.hq-login-box button { width: 100%; padding: 10px; font-size: 14px; }
 .font-scale-control { position: absolute; top: 14px; right: 18px; z-index: 500; display: flex; align-items: center; gap: 2px; background: #161a23; padding: 5px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.18); }
 .font-scale-control button { background: transparent; border: 1px solid #3a4150; color: #cbd2e0; width: 26px; height: 26px; border-radius: 5px; cursor: pointer; font-weight: 700; font-size: 14px; line-height: 1; }
 .font-scale-control button:hover { background: #262c3a; }
@@ -255,7 +263,10 @@ body.font-scale-3 { zoom: 1.3; }
       <a href="#shop-settings" data-route="shop-settings">판매몰 배너 설정</a>
     </nav>
     <div id="dealer-app-banner"></div>
-    <div class="sidebar-footer"><a href="#portal-login">대리점 포털 바로가기 →</a></div>
+    <div class="sidebar-footer">
+      <a href="#portal-login">대리점 포털 바로가기 →</a>
+      <div style="margin-top:8px;"><a href="#" id="hq-logout-link">로그아웃</a></div>
+    </div>
   </aside>
   <aside class="sidebar" id="portal-sidebar">
     <h1>H2VA25 포털</h1>
@@ -1210,18 +1221,73 @@ function route() {
   if (hashChanged) window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", route);
-window.addEventListener("DOMContentLoaded", function () {
-  initFontScaleControl();
+
+function renderHqLoginForm(errorMsg) {
+  return '' +
+    '<div class="hq-login-box">' +
+    '<h2>H2VA25 본사 관리자 로그인</h2>' +
+    (errorMsg ? '<div class="hq-login-error">' + esc(errorMsg) + '</div>' : '') +
+    '<form id="hq-login-form">' +
+    '<div class="field"><label>이메일</label><input type="email" name="email" required autocomplete="username"></div>' +
+    '<div class="field"><label>비밀번호</label><input type="password" name="password" required autocomplete="current-password"></div>' +
+    '<button type="submit">로그인</button>' +
+    '</form>' +
+    '</div>';
+}
+function showHqLogin(errorMsg) {
+  document.querySelector(".shell").classList.add("auth-pending");
+  var mainEl = document.getElementById("main");
+  mainEl.innerHTML = renderHqLoginForm(errorMsg);
+  document.getElementById("hq-login-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var fd = new FormData(ev.target);
+    var email = (fd.get("email") || "").trim();
+    var password = fd.get("password") || "";
+    mainEl.innerHTML = renderHqLoginForm() ;
+    var submitBtn = ev.target.querySelector("button");
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "로그인 중..."; }
+    supabaseClient.auth.signInWithPassword({ email: email, password: password }).then(function (res) {
+      if (res.error) { showHqLogin("로그인에 실패했습니다: " + res.error.message); return; }
+      bootstrapApp();
+    }).catch(function (e) {
+      showHqLogin("로그인 중 오류가 발생했습니다: " + (e && e.message ? e.message : e));
+    });
+  });
+}
+async function bootstrapApp() {
   var mainEl = document.getElementById("main");
   mainEl.innerHTML = '<div style="padding:60px 20px;text-align:center;color:#8a7f6f;">데이터를 불러오는 중입니다...</div>';
-  loadStateFromSupabase().then(function (loaded) {
-    state = loaded;
+  try {
+    if (!window.PORTAL_ONLY && !window.SHOP_ONLY) {
+      var sessionRes = await supabaseClient.auth.getSession();
+      var session = sessionRes.data && sessionRes.data.session;
+      if (!session) { showHqLogin(); return; }
+      var hqCheck = await supabaseClient.from("hq_staff").select("auth_user_id").eq("auth_user_id", session.user.id).maybeSingle();
+      if (hqCheck.error || !hqCheck.data) {
+        await supabaseClient.auth.signOut();
+        showHqLogin("본사 관리자 권한이 없는 계정입니다.");
+        return;
+      }
+      document.querySelector(".shell").classList.remove("auth-pending");
+    }
+    state = await loadStateFromSupabase();
     if (patchShopBannerDefaults()) saveState();
     route();
-  }).catch(function (e) {
+  } catch (e) {
     console.error("초기 데이터 로드 실패", e);
     mainEl.innerHTML = '<div style="padding:60px 20px;text-align:center;color:#b81d25;">데이터를 불러오지 못했습니다. 네트워크 상태를 확인하고 새로고침 해주세요.<br><span style="font-size:12px;color:#999;">(' + (e && e.message ? e.message : e) + ')</span></div>';
-  });
+  }
+}
+window.addEventListener("DOMContentLoaded", function () {
+  initFontScaleControl();
+  var logoutLink = document.getElementById("hq-logout-link");
+  if (logoutLink) {
+    logoutLink.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      supabaseClient.auth.signOut().then(function () { location.hash = ""; location.reload(); });
+    });
+  }
+  bootstrapApp();
 });
 
 // ───────────────────────── 판매 몰(고객용, {대리점 전용링크}.h2va25.com) ─────────────────────────
