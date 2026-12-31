@@ -757,7 +757,7 @@ function deletedProducts() { return state.products.filter(function (p) { return 
 function activeStockLots() { return state.stockLots.filter(function (l) { return !l.deletedAt; }); }
 function deletedStockLots() { return state.stockLots.filter(function (l) { return !!l.deletedAt; }); }
 
-var orderFilter = { dealerId: "", orderType: "", status: "", dateFrom: todayStr(), dateTo: todayStr() };
+var orderFilter = { dealerId: "", status: "", dateFrom: todayStr(), dateTo: todayStr() };
 var settlementView = null; // 정산 배치 실행 결과를 재렌더링 후에도 유지하기 위한 임시 상태(저장하지 않음)
 var settlementHistoryFilterDealerId = ""; // "정산 내역" 표를 대리점별로 걸러보기 위한 필터(저장하지 않음)
 var expandedSettlementIds = {}; // "정산 내역" 표에서 상세보기를 펼친 행 id 집합(저장하지 않음)
@@ -777,7 +777,7 @@ function esc(s) {
   });
 }
 var ORDER_TYPE_LABEL = { NORMAL: "일반", AGENCY: "대행", BULK: "사입" };
-var STATUS_LABEL = { PENDING: "접수", PROCESSED: "처리완료", PICKED_UP: "집화", IN_TRANSIT: "배송중", DELIVERED: "배송완료" };
+var STATUS_LABEL = { PENDING: "접수", PROCESSED: "주문처리 완료", PICKED_UP: "집화", IN_TRANSIT: "배송중", DELIVERED: "배송완료" };
 var SHIP_STATUS_OPTIONS = ["PENDING", "PROCESSED", "PICKED_UP", "IN_TRANSIT", "DELIVERED"];
 // 배송상태가 "집화"(택배사 인수) 이상으로 넘어가면 그 시점에 주문 상품 수량만큼 재고를 자동 차감한다.
 function statusIndex(s) { return SHIP_STATUS_OPTIONS.indexOf(s); }
@@ -3866,7 +3866,6 @@ function renderOrders() {
   var filtered = state.orders.filter(function (o) {
     if (orderFilter.dealerId === "hq" && o.dealerId !== null) return false;
     if (orderFilter.dealerId && orderFilter.dealerId !== "hq" && o.dealerId !== Number(orderFilter.dealerId)) return false;
-    if (orderFilter.orderType && o.orderType !== orderFilter.orderType) return false;
     if (orderFilter.status && o.shippingStatus !== orderFilter.status) return false;
     var orderDate = o.orderedAt.slice(0, 10);
     if (orderFilter.dateFrom && orderDate < orderFilter.dateFrom) return false;
@@ -3918,8 +3917,8 @@ function renderOrders() {
         '<input class="ship-courier" data-oid="' + o.id + '" placeholder="택배사" value="' + esc(o.courier || "") + '" style="min-width:90px">' +
         '<input class="ship-tracking" data-oid="' + o.id + '" placeholder="운송장번호" value="' + esc(o.trackingNumber || "") + '" style="min-width:120px">' +
         '<button class="ship-save" data-oid="' + o.id + '">저장</button>' +
-        (o.shippingStatus === "PENDING" ? '<button class="mark-processed secondary" data-oid="' + o.id + '">처리완료 표시</button>' : "") +
-        (o.shippingStatus === "PROCESSED" ? '<button class="undo-processed secondary" data-oid="' + o.id + '">처리완료 취소</button>' : "") +
+        (o.shippingStatus === "PENDING" ? '<button class="mark-processed secondary" data-oid="' + o.id + '">주문처리 완료 표시</button>' : "") +
+        (o.shippingStatus === "PROCESSED" ? '<button class="undo-processed secondary" data-oid="' + o.id + '">주문처리 완료 취소</button>' : "") +
         (o.returned ? '<span class="badge" style="background:#fee2e2;color:#991b1b;">반품됨(재고 복원)</span>' :
           o.stockDeducted ? '<span class="badge info">재고 차감됨</span><button class="return-order secondary" data-oid="' + o.id + '">반품 처리</button>' : "") +
       '</div></td>' +
@@ -3930,37 +3929,37 @@ function renderOrders() {
     '<div class="page-header"><h2>주문 관리</h2></div>' +
     '<div class="card">' +
     '<div class="form-row">' +
-      '<button id="quick-today" class="secondary">오늘</button>' +
-      '<button id="quick-yesterday" class="secondary">어제</button>' +
-      '<button id="quick-this-week" class="secondary">이번주</button>' +
-      '<button id="quick-this-month" class="secondary">이번달</button>' +
-      '<button id="quick-last-month" class="secondary">지난달</button>' +
-      '<button id="quick-unprocessed">미처리 주문 조회</button>' +
-    '</div>' +
-    '<p class="section-title">기간 설정</p>' +
-    '<div class="form-row">' +
       '<div class="field"><label>대리점</label><select id="f-dealer"><option value="">전체</option><option value="hq" ' + (orderFilter.dealerId === "hq" ? "selected" : "") + '>본사 직영몰</option>' + dealerOptions + '</select></div>' +
-      '<div class="field"><label>주문유형</label><select id="f-type"><option value="">전체</option>' +
-        ["NORMAL", "AGENCY", "BULK"].map(function (t) { return '<option value="' + t + '" ' + (orderFilter.orderType === t ? "selected" : "") + '>' + ORDER_TYPE_LABEL[t] + '</option>'; }).join("") +
-      '</select></div>' +
-      '<div class="field"><label>배송상태</label><select id="f-status"><option value="">전체</option>' +
+      '<div class="field"><label>조회 구분</label><select id="f-status"><option value="">전체</option>' +
         SHIP_STATUS_OPTIONS.map(function (s) { return '<option value="' + s + '" ' + (orderFilter.status === s ? "selected" : "") + '>' + STATUS_LABEL[s] + '</option>'; }).join("") +
       '</select></div>' +
-      '<div class="field"><label>주문일 시작</label><input type="date" id="f-date-from" value="' + esc(orderFilter.dateFrom) + '"></div>' +
-      '<div class="field"><label>주문일 종료</label><input type="date" id="f-date-to" value="' + esc(orderFilter.dateTo) + '"></div>' +
-      '<button id="apply-filter">조회</button>' +
     '</div>' +
+    '<p class="section-title">조회 기간</p>' +
+    '<div style="border:1px solid #e5e7eb;border-radius:8px;padding:14px;background:#fafbfc;">' +
+      '<div class="form-row" style="margin-bottom:10px;">' +
+        '<div class="field"><label>주문 시작일</label><input type="date" id="f-date-from" value="' + esc(orderFilter.dateFrom) + '"></div>' +
+        '<div class="field"><label>주문 종료일</label><input type="date" id="f-date-to" value="' + esc(orderFilter.dateTo) + '"></div>' +
+      '</div>' +
+      '<div class="form-row" style="margin-bottom:0;">' +
+        '<button id="quick-today" class="secondary">오늘</button>' +
+        '<button id="quick-yesterday" class="secondary">어제</button>' +
+        '<button id="quick-this-week" class="secondary">이번주</button>' +
+        '<button id="quick-this-month" class="secondary">이번달</button>' +
+        '<button id="quick-last-month" class="secondary">지난달</button>' +
+        '<button id="quick-unprocessed">미처리 주문 조회</button>' +
+      '</div>' +
+    '</div>' +
+    '<div class="form-row" style="margin-top:14px;"><button id="apply-filter">조회</button></div>' +
     '</div>' +
     '<div class="card"><h3>일자별 주문 현황 (현재 필터 기준)</h3>' +
     '<div class="table-wrap"><table><thead><tr><th>주문일자</th><th>주문건수</th><th>결제금액 합계</th></tr></thead><tbody>' + dailyRows + '</tbody></table></div></div>' +
     '<div class="card"><h3>주문 목록 (' + filtered.length + '건)</h3>' +
-    '<div class="form-row" style="margin-top:-6px;margin-bottom:14px;"><button id="bulk-mark-processed" class="secondary">선택한 주문 일괄 처리완료</button><p class="hint" style="margin:0;align-self:center;">"접수" 상태인 주문에만 체크박스가 표시됩니다.</p></div>' +
+    '<div class="form-row" style="margin-top:-6px;margin-bottom:14px;"><button id="bulk-mark-processed" class="secondary">선택한 주문 일괄 주문처리 완료</button><p class="hint" style="margin:0;align-self:center;">"접수" 상태인 주문에만 체크박스가 표시됩니다.</p></div>' +
     '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="chk-all"></th><th>주문번호</th><th>대리점</th><th>유형</th><th>고객</th><th>연락처</th><th>배송지 주소</th><th>결제금액</th><th>주문일시</th><th>배송정보</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
 }
 function mountOrders() {
   function applyFromForm() {
     orderFilter.dealerId = document.getElementById("f-dealer").value;
-    orderFilter.orderType = document.getElementById("f-type").value;
     orderFilter.status = document.getElementById("f-status").value;
     orderFilter.dateFrom = document.getElementById("f-date-from").value;
     orderFilter.dateTo = document.getElementById("f-date-to").value;
@@ -3972,8 +3971,8 @@ function mountOrders() {
     document.getElementById("f-date-from").value = from;
     document.getElementById("f-date-to").value = to;
   }
-  // "미처리 주문 조회"로 배송상태가 "접수"로 맞춰진 채 남아있으면 이후 처리완료된 주문이
-  // 보이지 않아 혼란스러우므로, 이 날짜 전용 버튼들은 배송상태를 "전체"로 함께 되돌려 준다.
+  // "미처리 주문 조회"로 조회 구분이 "접수"로 맞춰진 채 남아있으면 이후 주문처리 완료된 주문이
+  // 보이지 않아 혼란스러우므로, 이 날짜 전용 버튼들은 조회 구분을 "전체"로 함께 되돌려 준다.
   function resetStatusFilter() {
     document.getElementById("f-status").value = "";
   }
