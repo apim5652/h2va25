@@ -430,7 +430,7 @@ var DEALER_MAP = { id: "id", code: "code", name: "name", contactName: "contact_n
 // 화면을 열 때마다/아무 설정이나 저장할 때마다 전부 다시 내려받고 다시 올려보내게 되어 급격히 느려진다.
 // description은 그 상품을 실제로 열람/수정할 때만 따로(아래 ensureProductDescriptionLoaded, 저장은 submit 핸들러에서 개별 update) 다룬다.
 var PRODUCT_MAP = { id: "id", code: "code", name: "name", listPrice: "list_price", sellingPrice: "selling_price", soldOut: "sold_out", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
-var STOCKLOT_MAP = { id: "id", productId: "product_id", qty: "qty", addedAt: "added_at", note: "note", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
+var STOCKLOT_MAP = { id: "id", productId: "product_id", qty: "qty", addedAt: "added_at", note: "note", type: "type", unitPrice: "unit_price", deletedAt: "deleted_at", deletedBy: "deleted_by" };
 var DEALERPRODUCTCOST_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", cost: "cost", effectiveFrom: "effective_from" };
 var DEALERPRODUCTSELECTION_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", visible: "visible" };
 var DEALERPRODUCTSOLDOUT_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", soldOutAt: "sold_out_at" };
@@ -793,9 +793,10 @@ function deductStockForOrder(o, reasonLabel) {
   });
   o.stockDeducted = true;
 }
-// 반품 처리 — 한 주문 안에 담긴 상품이라도 미개봉(재판매 가능)인지 개봉(재판매 불가)인지가 상품마다 다를 수 있어서,
-// unopenedProductIds에 들어있는 상품만 재고를 다시 늘리고, 나머지(개봉) 상품은 손대지 않는다(= 재고가 차감된 상태 그대로 유지돼
-// 재판매 불가능한 물건이 재고 수량에 잘못 다시 잡히는 일을 막는다).
+// 반품 처리 — 한 주문 안에 담긴 상품이라도 미개봉(정상가 재판매 가능)인지 개봉(정상가 재판매 불가)인지가
+// 상품마다 다를 수 있어서, unopenedProductIds에 들어있는 상품만 "정상 재고"로 복원한다.
+// 나머지(개봉) 상품은 폐기하는 게 아니라 "개봉 재고"라는 별도 자산 Lot(type: OPENED)으로 쌓아서,
+// 정상 재고 수량에는 섞이지 않되 수량 자체는 사라지지 않고 조회·활용(할인 판매/재포장 전환)할 수 있게 한다.
 function restoreStockForOrder(o, unopenedProductIds, reasonLabel) {
   o.items.forEach(function (item) {
     var isUnopened = unopenedProductIds.indexOf(item.productId) !== -1;
@@ -803,20 +804,28 @@ function restoreStockForOrder(o, unopenedProductIds, reasonLabel) {
     if (isUnopened) {
       state.stockLots.push({
         id: nextId(state.stockLots), productId: item.productId, qty: item.qty, addedAt: todayStr(),
-        note: "주문 #" + o.id + " " + reasonLabel + "(미개봉) 재고 복원", type: "ADJUST"
+        note: "주문 #" + o.id + " " + reasonLabel + "(미개봉) 정상 재고 복원", type: "ADJUST"
+      });
+    } else {
+      state.stockLots.push({
+        id: nextId(state.stockLots), productId: item.productId, qty: item.qty, addedAt: todayStr(),
+        note: "주문 #" + o.id + " " + reasonLabel + "(개봉) 개봉 재고로 전환", type: "OPENED"
       });
     }
   });
   o.stockDeducted = false;
   o.returned = true;
 }
-// 주문 목록의 "반품됨" 배지에 상품별 재고 복원 여부를 요약해서 보여준다.
+// 주문 목록의 "반품됨" 배지에 상품별 재고 처리 결과를 요약해서 보여준다.
+// (개봉 상품도 폐기되는 게 아니라 "개봉 재고"로 전환되므로, 정상 재고 복원 여부만으로 "미복원"이라 부르면
+// 오해의 소지가 있어 개봉 재고 전환 여부까지 함께 안내한다.)
 function returnedBadgeLabel(o) {
   var items = o.items || [];
+  if (items.length === 0) return "반품됨(재고 미복원)";
   var restockedCount = items.filter(function (it) { return it.restocked; }).length;
-  if (items.length === 0 || restockedCount === 0) return "반품됨(재고 미복원)";
-  if (restockedCount === items.length) return "반품됨(재고 복원)";
-  return "반품됨(재고 일부 복원 " + restockedCount + "/" + items.length + ")";
+  if (restockedCount === items.length) return "반품됨(정상 재고 복원)";
+  if (restockedCount === 0) return "반품됨(개봉 재고로 전환)";
+  return "반품됨(정상 재고 " + restockedCount + "/" + items.length + " · 나머지 개봉 재고)";
 }
 // 전날 택배 마감 전까지 포장을 끝낸 주문을 "처리완료"로 표시해두면, 다음날 아침 집화되기 전까지
 // "이미 처리해둔 건"과 "마감 이후 들어와 아직 처리 전인 건"을 구분할 수 있다.
@@ -858,8 +867,16 @@ function productById(id) { return state.products.find(function (p) { return p.id
 
 // 현재 재고는 입고 Lot들의 합계로 계산한다(직접 수정하지 않고, 재고 관리 메뉴의 입고 등록으로만 늘어남)
 function stockOf(productId) {
+  // "정상 재고"(정상가로 판매 가능한 재고) — 개봉 재고(OPENED)는 별도 자산이라 여기서 제외한다.
   return activeStockLots()
-    .filter(function (l) { return l.productId === productId; })
+    .filter(function (l) { return l.productId === productId && l.type !== "OPENED"; })
+    .reduce(function (sum, l) { return sum + l.qty; }, 0);
+}
+function openedStockOf(productId) {
+  // "개봉 재고" — 반품된 상품 중 포장을 개봉해 정상가로는 못 팔지만, 할인 판매하거나
+  // 재포장해서 정상 재고로 되돌릴 수 있는 자산성 재고. 정상 재고 합계(stockOf)와는 분리해서 집계한다.
+  return activeStockLots()
+    .filter(function (l) { return l.productId === productId && l.type === "OPENED"; })
     .reduce(function (sum, l) { return sum + l.qty; }, 0);
 }
 function lotsForProduct(productId) {
@@ -948,9 +965,21 @@ function computeSettlement(periodStart, periodEnd, dealerId) {
   };
 }
 
+// 기간 내 "개봉 재고 소진(할인 판매)"로 처리된 매출(판매가 × 수량)을 집계한다.
+// 대리점 정산과는 무관한 본사 직영 매출이므로 computeSettlement()의 대리점별 집계와는 분리해서 계산하고,
+// 대시보드의 "회사 전체 매출 현황"에서만 더해서 보여준다(대리점별 정산 실행 화면에는 영향을 주지 않음).
+function computeOpenedStockSalesRevenue(periodStart, periodEnd) {
+  return activeStockLots()
+    .filter(function (l) {
+      return l.type === "OPENED" && l.qty < 0 && l.unitPrice != null &&
+        l.addedAt >= periodStart && l.addedAt <= periodEnd;
+    })
+    .reduce(function (sum, l) { return sum + (-l.qty) * l.unitPrice; }, 0);
+}
+
 // ───────────────────────── 재고 관리(입고/조정 Lot) ─────────────────────────
 var inventoryFilterProductId = "ALL";
-var LOT_TYPE_LABEL = { IN: "입고", ADJUST: "조정" };
+var LOT_TYPE_LABEL = { IN: "입고", ADJUST: "조정", OPENED: "개봉재고" };
 function renderInventoryTabs(current) {
   var tabs = [
     { hash: "inventory", label: "재고 현황" },
@@ -973,7 +1002,8 @@ function renderLotHistory() {
     var p = productById(l.productId);
     var sign = l.qty > 0 ? "+" : ""; // 음수는 toLocaleString이 자체적으로 "-"를 붙여줌
     var typeLabel = LOT_TYPE_LABEL[l.type] || "입고";
-    var typeBadge = l.type === "ADJUST" ? '<span class="badge info">조정</span>' : '<span class="badge muted">입고</span>';
+    var typeBadge = l.type === "ADJUST" ? '<span class="badge info">조정</span>' :
+      l.type === "OPENED" ? '<span class="badge warn">개봉재고</span>' : '<span class="badge muted">입고</span>';
     var isDeleted = !!l.deletedAt;
     var actionCell = isDeleted
       ? '<span class="badge warn">삭제됨</span> <button type="button" class="restore-lot secondary" data-id="' + l.id + '">복구</button>'
@@ -1115,18 +1145,24 @@ function renderInventoryStatus() {
   var summaryRows = activeProducts().map(function (p) {
     var lots = lotsForProduct(p.id);
     var lastChanged = lots.length ? esc(lots[0].addedAt) : "-";
+    var opened = openedStockOf(p.id);
     return '<tr>' +
       '<td>' + esc(p.code) + '</td>' +
       '<td>' + esc(p.name) + (p.type === "SET" ? ' <span class="badge info">세트</span>' : '') + '</td>' +
       '<td>' + stockOf(p.id).toLocaleString("ko-KR") + '</td>' +
+      '<td>' + (opened > 0 ? '<span class="badge warn">' + opened.toLocaleString("ko-KR") + '</span>' : '0') + '</td>' +
       '<td>' + lastChanged + '</td>' +
     '</tr>';
   }).join("");
 
   return '' +
     renderInventoryTabs("inventory") +
+    '<ul class="header-notes subtab-notes">' +
+      '<li>"개봉 재고"는 반품 중 포장을 개봉해 정상가로는 재판매할 수 없는 상품을 따로 모아둔 수량으로, "정상 재고"에는 포함되지 않습니다(폐기된 게 아니라 할인 판매하거나 재포장해서 정상 재고로 되돌릴 수 있는 자산입니다).</li>' +
+      '<li>개봉 재고를 할인 판매·폐기로 소진하거나 재포장해서 정상 재고로 되돌리려면 "입고 및 수정" 탭의 "개봉 재고 관리"를 이용하세요.</li>' +
+    '</ul>' +
     '<div class="card"><h3>상품별 재고 현황</h3>' +
-    '<div class="table-wrap"><table><thead><tr><th>코드</th><th>상품명</th><th>현재 재고</th><th>최근 변동일</th></tr></thead><tbody>' + summaryRows + '</tbody></table></div>' +
+    '<div class="table-wrap"><table><thead><tr><th>코드</th><th>상품명</th><th>정상 재고</th><th>개봉 재고(할인 전용)</th><th>최근 변동일</th></tr></thead><tbody>' + summaryRows + '</tbody></table></div>' +
     '</div>';
 }
 function mountInventoryStatus() {}
@@ -1168,6 +1204,43 @@ function renderInventoryIn() {
     '</div>' +
     '<div style="margin-top:4px;"><button type="submit">조정 등록</button></div>' +
     '</form></div>' +
+    '<div class="card"><h3>개봉 재고 관리</h3>' +
+    '<p class="hint">반품 처리 시 "개봉" 상품으로 분류된 재고(정상가로는 판매 불가하지만 할인 판매하거나 재포장해서 정상 재고로 되돌릴 수 있는 자산)를 처리합니다. 상품별 현재 개봉 재고 수량은 "재고 현황" 탭에서 확인할 수 있습니다.</p>' +
+    '<div style="display:grid;grid-template-columns:1fr;gap:16px;">' +
+    '<div>' +
+    '<h4 style="margin:0 0 8px;">① 재포장 → 정상 재고로 전환</h4>' +
+    '<p class="hint" style="margin-top:-4px;">개봉 재고를 다시 포장해서 온전한 정상 상품으로 만들었을 때 사용합니다. 입력한 수량만큼 개봉 재고에서 빠지고, 정상 재고로 그만큼 들어갑니다.</p>' +
+    '<form id="opened-convert-form">' +
+    '<div class="form-row">' +
+      '<div class="field"><label>상품 선택</label><select name="productId" required>' + productOptions + '</select></div>' +
+      '<div class="field"><label>전환 수량</label><input name="qty" type="number" min="1" placeholder="예: 3" required></div>' +
+      '<div class="field"><label>처리일자</label><input name="addedAt" type="date" value="' + todayStr() + '" required></div>' +
+      '<div class="field"><label>메모(선택)</label><input name="note" placeholder="예: 재포장 완료"></div>' +
+    '</div>' +
+    '<div style="margin-top:4px;"><button type="submit">정상 재고로 전환</button></div>' +
+    '</form>' +
+    '</div>' +
+    '<div style="border-top:1px solid var(--border);padding-top:16px;">' +
+    '<h4 style="margin:0 0 8px;">② 할인 판매·폐기로 소진</h4>' +
+    '<p class="hint" style="margin-top:-4px;">개봉 재고를 개봉된 상태 그대로 할인 판매했거나, 판매가 불가능해 폐기했을 때 사용합니다. 입력한 수량만큼 개봉 재고에서 빠지며, 정상 재고에는 영향이 없습니다.</p>' +
+    '<form id="opened-deplete-form">' +
+    '<div class="form-row">' +
+      '<div class="field"><label>상품 선택</label><select name="productId" required>' + productOptions + '</select></div>' +
+      '<div class="field"><label>처리 사유</label>' +
+        '<label style="display:block;font-weight:400;"><input type="radio" name="reason" value="SOLD" checked> 할인 판매</label>' +
+        '<label style="display:block;font-weight:400;"><input type="radio" name="reason" value="DISPOSED"> 폐기</label>' +
+      '</div>' +
+      '<div class="field"><label>수량</label><input name="qty" type="number" min="1" placeholder="예: 2" required></div>' +
+      '<div class="field" id="opened-deplete-price-field"><label>판매가(개당)</label><input name="unitPrice" type="number" min="0" placeholder="예: 15000"></div>' +
+      '<div class="field"><label>처리일자</label><input name="addedAt" type="date" value="' + todayStr() + '" required></div>' +
+      '<div class="field"><label>메모</label><input name="note" placeholder="예: 대리점 OOO 할인 판매" required></div>' +
+    '</div>' +
+    '<p class="hint" style="margin-top:-4px;">"할인 판매"는 판매가를 입력하면 (판매가 × 수량)이 대시보드의 "회사 전체 매출 현황"에 매출로 함께 집계됩니다. "폐기"는 매출이 발생하지 않으므로 판매가를 입력하지 않아도 됩니다.</p>' +
+    '<div style="margin-top:4px;"><button type="submit">개봉 재고 소진 처리</button></div>' +
+    '</form>' +
+    '</div>' +
+    '</div>' +
+    '</div>' +
     '<div id="pll-upload-wrap">' + renderPllUploadCard() + '</div>';
 }
 function mountInventoryIn() {
@@ -1200,6 +1273,79 @@ function mountInventoryIn() {
     saveState();
     location.hash = "#inventory-history";
   });
+
+  // ① 개봉 재고 → 재포장 → 정상 재고 전환: 개봉 재고에서 qty만큼 빼고, 정상 재고에 qty만큼 더한다(Lot 2개를 묶어서 기록).
+  var convertForm = document.getElementById("opened-convert-form");
+  if (convertForm) convertForm.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var fd = new FormData(convertForm);
+    var productId = Number(fd.get("productId"));
+    var qty = Number(fd.get("qty"));
+    var addedAt = fd.get("addedAt") || todayStr();
+    var note = fd.get("note") || "";
+    if (!productId || !qty || qty <= 0) return;
+    var available = openedStockOf(productId);
+    if (qty > available) {
+      alert("개봉 재고(" + available.toLocaleString("ko-KR") + "개)보다 많은 수량은 전환할 수 없습니다.");
+      return;
+    }
+    var noteSuffix = note ? "(" + note + ")" : "";
+    state.stockLots.push({ id: nextId(state.stockLots), productId: productId, qty: -qty, addedAt: addedAt, note: "재포장 후 정상 재고로 전환" + noteSuffix, type: "OPENED" });
+    state.stockLots.push({ id: nextId(state.stockLots), productId: productId, qty: qty, addedAt: addedAt, note: "개봉 재고 재포장 전환(정상 재고로 편입)" + noteSuffix, type: "ADJUST" });
+    saveState();
+    location.hash = "#inventory-history";
+  });
+
+  // ② 개봉 재고를 할인 판매하거나 폐기해서 소진 처리: 개봉 재고에서만 qty만큼 뺀다(정상 재고는 영향 없음).
+  var depleteForm = document.getElementById("opened-deplete-form");
+  if (depleteForm) depleteForm.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var fd = new FormData(depleteForm);
+    var productId = Number(fd.get("productId"));
+    var qty = Number(fd.get("qty"));
+    var reason = fd.get("reason") || "SOLD";
+    var addedAt = fd.get("addedAt") || todayStr();
+    var note = fd.get("note") || "";
+    var unitPriceRaw = fd.get("unitPrice");
+    var unitPrice = unitPriceRaw !== null && unitPriceRaw !== "" ? Number(unitPriceRaw) : null;
+    if (!productId || !qty || qty <= 0 || !note) return;
+    if (reason === "SOLD" && (unitPrice === null || isNaN(unitPrice) || unitPrice < 0)) {
+      alert("할인 판매로 처리하려면 판매가(개당)를 입력해주세요. (매출 집계에 사용됩니다)");
+      return;
+    }
+    var available = openedStockOf(productId);
+    if (qty > available) {
+      alert("개봉 재고(" + available.toLocaleString("ko-KR") + "개)보다 많은 수량은 처리할 수 없습니다.");
+      return;
+    }
+    var reasonLabel = reason === "DISPOSED" ? "폐기" : "할인 판매";
+    var lot = { id: nextId(state.stockLots), productId: productId, qty: -qty, addedAt: addedAt, type: "OPENED" };
+    if (reason === "SOLD") {
+      lot.unitPrice = unitPrice;
+      lot.note = "개봉 재고 소진(" + reasonLabel + ", 단가 " + won(unitPrice) + "): " + note;
+    } else {
+      lot.note = "개봉 재고 소진(" + reasonLabel + "): " + note;
+    }
+    state.stockLots.push(lot);
+    saveState();
+    location.hash = "#inventory-history";
+  });
+
+  // "폐기"를 고르면 매출이 발생하지 않으므로 판매가 입력칸을 숨기고 필수 조건에서 뺀다.
+  var depletePriceField = document.getElementById("opened-deplete-price-field");
+  var depletePriceInput = depletePriceField ? depletePriceField.querySelector("input[name=unitPrice]") : null;
+  function syncDepletePriceField() {
+    if (!depleteForm || !depletePriceField) return;
+    var reasonVal = (depleteForm.querySelector("input[name=reason]:checked") || {}).value || "SOLD";
+    depletePriceField.style.display = reasonVal === "DISPOSED" ? "none" : "";
+    if (reasonVal === "DISPOSED" && depletePriceInput) depletePriceInput.value = "";
+  }
+  if (depleteForm) {
+    document.querySelectorAll("#opened-deplete-form input[name=reason]").forEach(function (r) {
+      r.addEventListener("change", syncDepletePriceField);
+    });
+    syncDepletePriceField();
+  }
 }
 
 function renderInventoryHistory() {
@@ -2176,11 +2322,12 @@ function renderDashboard() {
     '<div class="table-wrap" style="margin-top:14px;"><table><thead><tr><th>용어</th><th>의미</th></tr></thead><tbody>' +
       '<tr><td>전체 누적 매출</td><td>전체 기간 고객 결제 총액(대리점+직영몰)</td></tr>' +
       '<tr><td>누적 대리점 정산 금액</td><td>지금까지 대리점에 지급(예정 포함)한 총액</td></tr>' +
-      '<tr><td>본사의 제품 판매 매출</td><td>선택 기간 고객 결제 총액(대리점+직영몰)</td></tr>' +
+      '<tr><td>본사의 제품 판매 매출</td><td>선택 기간 고객 결제 총액(대리점+직영몰) + 개봉재고 할인판매 매출</td></tr>' +
       '<tr><td>본사의 대리점 공급 매출</td><td>대리점에 원가로 공급한 금액(회사 몫)</td></tr>' +
       '<tr><td>본사 직영몰 매출</td><td>직영몰 고객 결제액</td></tr>' +
+      '<tr><td>개봉재고 할인판매 매출</td><td>반품된 개봉 상품을 "재고 > 입고 및 수정 > 개봉 재고 관리"에서 할인 판매(판매가 입력)로 소진 처리한 금액의 합(폐기 처리분은 제외)</td></tr>' +
       '<tr><td>대리점 정산 금액</td><td>대리점에 지급하는 마진(고객 결제액 − 매입가)</td></tr>' +
-      '<tr><td>본사 매출 이익</td><td>회사가 최종적으로 남기는 돈(공급 매출 + 직영몰 매출)</td></tr>' +
+      '<tr><td>본사 매출 이익</td><td>회사가 최종적으로 남기는 돈(공급 매출 + 직영몰 매출 + 개봉재고 할인판매 매출)</td></tr>' +
     '</tbody></table></div></details></div>' +
     '<div class="card"><h3>회사 전체 매출 현황</h3>' +
     '<p class="section-title">기간 설정</p>' +
@@ -2198,7 +2345,7 @@ function renderDashboard() {
     '<div class="form-row">' +
       '<button type="submit">조회</button>' +
     '</div></form>' +
-    '<div id="dash-revenue-summary">' + (dashboardRevenueView ? renderSettlementSummary(dashboardRevenueView) : "") + '</div>' +
+    '<div id="dash-revenue-summary">' + (dashboardRevenueView ? renderSettlementSummary(dashboardRevenueView, computeOpenedStockSalesRevenue(dashboardRevenueView.periodStart, dashboardRevenueView.periodEnd)) : "") + '</div>' +
     '</div>' +
     '<div class="card"><h3>대리점별 매출 통계</h3><div class="table-wrap"><table><thead><tr><th>대리점</th><th>주문건수</th><th>누적 매출</th></tr></thead><tbody>' +
       byDealer.map(function (d) { return '<tr><td>' + esc(d.code) + ' ' + esc(d.name) + '</td><td>' + d.count + '건</td><td>' + won(d.revenue) + '</td></tr>'; }).join("") +
@@ -2217,7 +2364,7 @@ function mountDashboard() {
     e.preventDefault();
     var fd = new FormData(form);
     dashboardRevenueView = computeSettlement(fd.get("periodStart"), fd.get("periodEnd"));
-    document.getElementById("dash-revenue-summary").innerHTML = renderSettlementSummary(dashboardRevenueView);
+    document.getElementById("dash-revenue-summary").innerHTML = renderSettlementSummary(dashboardRevenueView, computeOpenedStockSalesRevenue(dashboardRevenueView.periodStart, dashboardRevenueView.periodEnd));
   });
   function fillDates(from, to) {
     document.getElementById("dash-rev-date-from").value = from;
@@ -4134,7 +4281,7 @@ function defaultPeriod() {
   var firstOfPrevMonth = new Date(lastOfPrevMonth.getFullYear(), lastOfPrevMonth.getMonth(), 1);
   return { start: localDateStr(firstOfPrevMonth), end: localDateStr(lastOfPrevMonth) };
 }
-function renderSettlementSummary(result) {
+function renderSettlementSummary(result, openedStockRevenue) {
   var dealerRows = Object.keys(result.perDealer).map(function (dealerId) {
     var d = dealerById(Number(dealerId));
     var agg = result.perDealer[dealerId];
@@ -4144,12 +4291,19 @@ function renderSettlementSummary(result) {
   }).join("");
   if (!dealerRows) dealerRows = '<tr><td colspan="4" style="color:#6b7280;">해당 기간에 대리점 주문이 없습니다.</td></tr>';
 
-  var hqOperatingProfit = result.totals.totalCost + result.hqRevenue; // 본사 매출 이익 = 본사의 제품 판매 매출 − 대리점 정산 금액 합계(= 본사의 대리점 공급 매출 + 직영몰 매출)
+  // openedStockRevenue는 "개봉 재고 소진(할인 판매)"로 생긴, 정규 주문과는 무관한 본사 직영 매출이다.
+  // 대리점 정산(perDealer/totals.amount)과는 완전히 무관하므로, 호출한 쪽(대시보드의 회사 전체 매출 현황)에서만
+  // 넘겨주고 더해서 보여준다 — 특정 대리점 정산 미리보기 화면에서는 이 인자를 넘기지 않아 표시되지 않는다.
+  var hasOpenedRevenue = typeof openedStockRevenue === "number";
+  var openedRevenue = hasOpenedRevenue ? openedStockRevenue : 0;
+  var displayedCompanyRevenue = result.companyRevenue + openedRevenue;
+  var hqOperatingProfit = result.totals.totalCost + result.hqRevenue + openedRevenue; // 본사 매출 이익 = 본사의 제품 판매 매출 − 대리점 정산 금액 합계(= 본사의 대리점 공급 매출 + 직영몰 매출 + 개봉재고 할인판매 매출)
   return '' +
     '<div class="grid-stats" style="margin-bottom:20px;">' +
-      statTile("본사의 제품 판매 매출", won(result.companyRevenue)) +
+      statTile("본사의 제품 판매 매출", won(displayedCompanyRevenue)) +
       statTile("본사의 대리점 공급 매출", won(result.totals.totalCost)) +
       statTile("본사 직영몰 매출 (" + result.hqOrderCount + "건)", won(result.hqRevenue)) +
+      (hasOpenedRevenue ? statTile("개봉재고 할인판매 매출", won(openedRevenue)) : "") +
       statTile("대리점 정산 금액 합계", won(result.totals.amount)) +
       statTile("본사 매출 이익", won(hqOperatingProfit)) +
     '</div>' +
