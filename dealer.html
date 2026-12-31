@@ -2768,6 +2768,7 @@ function renderProductEdit(id) {
     '<div class="divider"></div>' +
     '<p class="section-title">기본 정보</p>' +
     '<div class="form-row">' +
+      '<div class="field"><label>상품코드</label><input name="code" value="' + esc(p.code) + '" placeholder="예: P005" required></div>' +
       '<div class="field"><label>상품명</label><input name="name" value="' + esc(p.name) + '" required></div>' +
       '<div class="field"><label>정상가</label><input name="listPrice" type="number" value="' + p.listPrice + '"></div>' +
       '<div class="field"><label>고객판매가(전 대리점 공통)</label><input name="sellingPrice" type="number" value="' + p.sellingPrice + '" required></div>' +
@@ -2806,12 +2807,31 @@ function mountProductEdit(id) {
     var p = productById(id);
     var fd = new FormData(form);
     var type = fd.get("product-type") || "SINGLE";
+    var newCode = fd.get("code");
+    // 등록 화면과 같은 이유로, 다른(삭제 안 된) 상품이 이미 쓰고 있는 코드로는 저장이 서버에서 실패하므로 미리 막는다.
+    var dupActive = state.products.filter(function (o) { return o.id !== p.id && !o.deletedAt && o.code === newCode; })[0];
+    if (dupActive) {
+      alert("이미 사용 중인 상품코드입니다: \"" + newCode + "\" (" + dupActive.name + ")\n다른 코드를 입력해주세요.");
+      return;
+    }
+    var dupTrashed = state.products.filter(function (o) { return o.id !== p.id && o.deletedAt && o.code === newCode; })[0];
+    if (dupTrashed && !window.confirm(
+      "\"" + newCode + "\" 코드는 휴지통에 있는 상품(\"" + dupTrashed.name + "\")이 이미 사용했던 코드입니다.\n계속 저장하시겠습니까?"
+    )) {
+      return;
+    }
     var setItems = Object.keys(setItemSelections).map(function (pid) {
       return { productId: Number(pid), qty: setItemSelections[pid] };
     });
+    // 저장이 서버에서 끝내 실패할 경우 메모리만 바뀐 채로 남지 않도록(= 등록 화면에서 겪은 것과 같은 유령 상태),
+    // 여기서 바꾸기 전 값을 전부 기억해뒀다가 실패하면 그대로 되돌린다.
+    var before = {
+      code: p.code, name: p.name, listPrice: p.listPrice, sellingPrice: p.sellingPrice,
+      images: (p.images || []).slice(), description: p.description, type: p.type, setItems: (p.setItems || []).slice()
+    };
     var oldListPrice = p.listPrice, oldSellingPrice = p.sellingPrice;
     var newListPrice = Number(fd.get("listPrice")), newSellingPrice = Number(fd.get("sellingPrice"));
-    p.name = fd.get("name"); p.listPrice = newListPrice; p.sellingPrice = newSellingPrice;
+    p.code = newCode; p.name = fd.get("name"); p.listPrice = newListPrice; p.sellingPrice = newSellingPrice;
     p.images = productDraftImages.slice();
     var description = document.getElementById("rte-editor").innerHTML;
     p.description = description;
@@ -2831,6 +2851,11 @@ function mountProductEdit(id) {
           if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "저장"; }
           return;
         }
+        if (before.code !== newCode) {
+          logAudit("product.code_change", "products", p.id, before.code + " → " + newCode + " (" + p.name + ")", {
+            before: { code: before.code }, after: { code: newCode }
+          });
+        }
         if (oldListPrice !== newListPrice || oldSellingPrice !== newSellingPrice) {
           logAudit("product.price_change", "products", p.id, p.code + " " + p.name, {
             before: { listPrice: oldListPrice, sellingPrice: oldSellingPrice },
@@ -2840,6 +2865,11 @@ function mountProductEdit(id) {
         location.hash = "#products";
       })
       .catch(function () {
+        // 서버 저장이 끝내 실패하면(실패 알림은 saveState() 내부에서 이미 띄움), 메모리만 바뀐 채로
+        // 화면에 잘못 반영돼 보이지 않도록 저장 전 값으로 되돌린다.
+        p.code = before.code; p.name = before.name; p.listPrice = before.listPrice; p.sellingPrice = before.sellingPrice;
+        p.images = before.images; p.description = before.description; p.type = before.type; p.setItems = before.setItems;
+        route();
         if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "저장"; }
       });
   });
