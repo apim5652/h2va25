@@ -424,7 +424,7 @@ function unmapFields(row, map) {
   });
   return out;
 }
-var DEALER_MAP = { id: "id", code: "code", name: "name", contactName: "contact_name", phone: "phone", slug: "slug", loginEmail: "login_email", password: "password", active: "active" };
+var DEALER_MAP = { id: "id", code: "code", name: "name", contactName: "contact_name", phone: "phone", slug: "slug", loginEmail: "login_email", password: "password", active: "active", deletedAt: "deleted_at", deletedBy: "deleted_by" };
 // description(상세 설명)은 여기서 뺐다 — 사진이 통째로 base64로 박혀 있어 상품 하나당 많게는 수 MB까지 커지는데,
 // 이 맵은 "상품 목록을 통째로 불러오거나 저장"할 때 쓰이는 공용 경로라 여기 넣으면 상품을 몇 개만 추가해도
 // 화면을 열 때마다/아무 설정이나 저장할 때마다 전부 다시 내려받고 다시 올려보내게 되어 급격히 느려진다.
@@ -765,6 +765,17 @@ function activeProducts() {
 function deletedProducts() { return state.products.filter(function (p) { return !!p.deletedAt; }); }
 function activeStockLots() { return state.stockLots.filter(function (l) { return !l.deletedAt; }); }
 function deletedStockLots() { return state.stockLots.filter(function (l) { return !!l.deletedAt; }); }
+// 대리점도 상품과 같은 소프트 삭제(휴지통) 방식을 쓴다 — 삭제해도 그 대리점이 이미 발생시킨
+// 주문·정산 기록은 DB에 그대로 남아 "정산 내역 조회"/"주문 관리"에서 계속 확인할 수 있다(실제로 행을
+// 지우면 orders/settlements 등 7개 표가 외래키로 참조하고 있어 DB가 삭제 자체를 막는다 — 직접 확인함).
+function activeDealers() { return state.dealers.filter(function (d) { return !d.deletedAt; }); }
+function deletedDealers() { return state.dealers.filter(function (d) { return !!d.deletedAt; }); }
+// 대리점 포털 로그인과 판매몰(상품 상세·장바구니·결제 포함)이 실제로 쓰일 수 있는 상태인지의 단일 기준.
+// "활성 상태" 체크 해제와 "삭제" 둘 다 여기로 모여서, 한쪽만 고치고 다른 화면은 못 막는 일이 없게 한다.
+function isDealerUsable(dealerId) {
+  var d = dealerById(dealerId);
+  return !!(d && d.active && !d.deletedAt);
+}
 
 var orderFilter = { dealerId: "", status: "", dateFrom: todayStr(), dateTo: todayStr() };
 var returnModalOrderId = null; // 반품 처리 시 상품별 재고 복원 여부를 고르는 모달 — 열려있는 주문 id(닫혀있으면 null)
@@ -871,6 +882,15 @@ function lastYearRange() {
 var CHANNEL_LABEL = { SMS: "SMS", EMAIL: "이메일", PORTAL: "포털" };
 
 function dealerById(id) { return state.dealers.find(function (d) { return d.id === id; }); }
+// 전용 링크(슬러그) 입력값 정리 — "hsy.h2va25.com"처럼 전체 주소를 통째로 입력해도
+// "hsy"만 남긴다(실제로 이렇게 중복 입력된 사례가 있어 추가함). 영문 소문자/숫자/하이픈만 남긴다.
+function normalizeDealerSlug(raw) {
+  var s = (raw || "").trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, "");
+  s = s.replace(/\.h2va25\.com.*$/, "");
+  s = s.replace(/[^a-z0-9-]/g, "");
+  return s;
+}
 function productById(id) { return state.products.find(function (p) { return p.id === id; }); }
 
 // 현재 재고는 입고 Lot들의 합계로 계산한다(직접 수정하지 않고, 재고 관리 메뉴의 입고 등록으로만 늘어남)
@@ -1637,6 +1657,7 @@ function route() {
     var dsId = dsMatch ? Number(dsMatch[1]) : null;
     main.innerHTML = renderDealerSettings(dsId); mountDealerSettings();
   }
+  else if (hash === "dealer-trash") { main.innerHTML = renderDealerTrash(); mountDealerTrash(); }
   else if (hash === "orders") { main.innerHTML = renderOrders(); mountOrders(); }
   else if (hash === "settlements") { main.innerHTML = renderSettlements(); mountSettlements(); }
   else if (hash === "notifications") { main.innerHTML = renderNotifications(); mountNotifications(); }
@@ -1829,8 +1850,7 @@ function shopThumbHtml(p) {
     : "이미지 준비 중";
 }
 function renderShopMain(dealerId) {
-  var d = dealerById(dealerId);
-  if (!d || !d.active) {
+  if (!isDealerUsable(dealerId)) {
     return '<div class="card">현재 이용할 수 없는 몰입니다.</div>';
   }
   var products = shopSellableProducts(dealerId);
@@ -1852,10 +1872,12 @@ function renderShopMain(dealerId) {
 }
 function mountShopMain(dealerId) {}
 function renderShopProduct(dealerId, productId) {
-  var d = dealerById(dealerId);
   var p = productById(productId);
   var sellable = p && shopSellableProducts(dealerId).some(function (x) { return x.id === productId; });
-  if (!d || !p || !sellable) {
+  if (!isDealerUsable(dealerId)) {
+    return '<div class="card">현재 이용할 수 없는 몰입니다.</div>';
+  }
+  if (!p || !sellable) {
     return renderShopHeader(dealerId) + '<div class="card">판매하지 않는 상품입니다. <a href="#shop-' + dealerId + '">상품 목록으로</a></div>';
   }
   if (p.description === null) {
@@ -1907,6 +1929,9 @@ function mountShopProduct(dealerId, productId) {
   });
 }
 function renderShopCart(dealerId) {
+  if (!isDealerUsable(dealerId)) {
+    return '<div class="card">현재 이용할 수 없는 몰입니다.</div>';
+  }
   var cart = shopCartFor(dealerId);
   var rows = cart.map(function (c) {
     var p = productById(c.productId);
@@ -1947,6 +1972,9 @@ function mountShopCart(dealerId) {
   });
 }
 function renderShopCheckout(dealerId) {
+  if (!isDealerUsable(dealerId)) {
+    return '<div class="card">현재 이용할 수 없는 몰입니다.</div>';
+  }
   var cart = shopCartFor(dealerId);
   if (!cart.length) {
     return renderShopHeader(dealerId) + '<div class="card">장바구니가 비어 있습니다. <a href="#shop-' + dealerId + '">상품 보러 가기</a></div>';
@@ -1983,6 +2011,12 @@ function mountShopCheckout(dealerId) {
   if (!form) return;
   form.addEventListener("submit", function (e) {
     e.preventDefault();
+    // 주문 양식을 열어둔 사이에 본사가 이 대리점을 비활성화하거나 삭제했을 수도 있으니, 결제 직전에 다시 한 번 확인한다.
+    if (!isDealerUsable(dealerId)) {
+      alert("현재 이용할 수 없는 몰입니다.");
+      location.hash = "#shop-" + dealerId;
+      return;
+    }
     var cart = shopCartFor(dealerId);
     // 장바구니에 담아둔 뒤 품절(수동 전체/특정 대리점 품절, 또는 최소 재고 수량 도달로 인한 자동 품절) 처리된 상품이 있으면
     // 결제 직전에 다시 한 번 막는다. 상품 상세 페이지 진입 시점에만 확인하면, 담아둔 사이에 품절된 경우를 놓칠 수 있기 때문.
@@ -2350,8 +2384,8 @@ function initFontScaleControl() {
 
 // ───────────────────────── 대시보드 ─────────────────────────
 function renderDashboard() {
-  var dealerCount = state.dealers.length;
-  var activeDealerCount = state.dealers.filter(function (d) { return d.active; }).length;
+  var dealerCount = activeDealers().length;
+  var activeDealerCount = activeDealers().filter(function (d) { return d.active; }).length;
   var productCount = activeProducts().length;
   var soldOutCount = activeProducts().filter(function (p) { return isGloballySoldOut(p.id); }).length;
   var pendingOrders = state.orders.filter(function (o) { return o.shippingStatus !== "DELIVERED"; }).length;
@@ -3127,7 +3161,7 @@ var pmSelectedDealers = {};
 var pmDealerSearch = "";
 function renderDealerChecklist() {
   var q = pmDealerSearch.trim().toLowerCase();
-  var list = state.dealers.filter(function (d) {
+  var list = activeDealers().filter(function (d) {
     if (!q) return true;
     return (d.code + " " + d.name).toLowerCase().indexOf(q) !== -1;
   });
@@ -3230,10 +3264,12 @@ function mountProductManage() {
 
 // ───────────────────────── 대리점 관리 ─────────────────────────
 function renderDealerTabs(current) {
+  var trashCount = deletedDealers().length;
   var tabs = [
     { hash: "dealers", label: "목록" },
     { hash: "dealer-new", label: "등록" },
-    { hash: "dealer-settings", label: "설정 및 수정" }
+    { hash: "dealer-settings", label: "설정 및 수정" },
+    { hash: "dealer-trash", label: "휴지통" + (trashCount ? " (" + trashCount + ")" : "") }
   ];
   return '<div class="subtabs">' + tabs.map(function (t) {
     return '<a href="#' + t.hash + '" class="' + (t.hash === current ? "active" : "") + '">' + esc(t.label) + '</a>';
@@ -3247,7 +3283,7 @@ function dealerSellingCodes(dealerId) {
     .filter(Boolean);
 }
 function renderDealers() {
-  var rows = state.dealers.map(function (d) {
+  var rows = activeDealers().map(function (d) {
     var codes = dealerSellingCodes(d.id);
     var sellingCell = codes.length
       ? esc(codes.join(", ")) + ' <span class="badge info">' + codes.length + '개</span>'
@@ -3256,13 +3292,73 @@ function renderDealers() {
       '<td>' + esc(d.slug) + '.h2va25.com <a href="#shop-' + d.id + '" style="font-size:12px;">(몰 보기)</a></td>' +
       '<td style="white-space:normal;min-width:180px;">' + sellingCell + '</td>' +
       '<td>' + (d.active ? '<span class="badge ok">활성</span>' : '<span class="badge muted">비활성</span>') + '</td>' +
-      '<td><a href="#dealer-settings-' + d.id + '">설정</a></td></tr>';
+      '<td style="white-space:nowrap;"><a href="#dealer-settings-' + d.id + '">설정</a>' +
+      ((currentStaff && currentStaff.isOwner) ? ' <a href="javascript:void(0)" class="delete-dealer" data-id="' + d.id + '" style="color:var(--danger);margin-left:10px;">삭제</a>' : '') +
+      '</td></tr>';
   }).join("");
   return '' +
     renderDealerTabs("dealers") +
+    '<ul class="header-notes subtab-notes">' +
+      '<li>대리점 삭제는 사장님(대표) 계정만 할 수 있습니다. 삭제하면 그 대리점의 포털 로그인과 판매몰이 즉시 막히고 목록에서도 사라지지만, "휴지통" 탭에서 언제든 복구할 수 있습니다.</li>' +
+      '<li>이미 발생한 주문·정산 기록은 대리점을 삭제해도 그대로 보존되어 "주문 관리"/"정산 관리"에서 계속 조회할 수 있습니다.</li>' +
+    '</ul>' +
     '<div class="card"><h3>대리점 목록</h3><div class="table-wrap"><table><thead><tr><th>코드</th><th>상호명</th><th>담당자</th><th>연락처</th><th>전용 링크</th><th>대리점 판매 상품</th><th>상태</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
 }
-function mountDealers() {}
+function mountDealers() {
+  document.querySelectorAll(".delete-dealer").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = Number(btn.getAttribute("data-id"));
+      var d = dealerById(id);
+      if (!d) return;
+      var usedInHistory = state.orders.some(function (o) { return o.dealerId === id; }) ||
+        state.settlements.some(function (s) { return s.dealerId === id; });
+      var warnMsg = "정말 \"" + d.name + "\"(" + d.code + ") 대리점을 삭제하시겠습니까?\n삭제하면 이 대리점의 포털 로그인과 판매몰(" + d.slug + ".h2va25.com)이 즉시 이용 불가능해지고 목록에서도 사라집니다.\n\"휴지통\" 탭에서 나중에 복구할 수 있습니다.";
+      if (usedInHistory) warnMsg += "\n\n이미 이 대리점으로 발생한 주문·정산 기록이 있습니다. 삭제해도 그 기록은 지워지지 않고 그대로 보존되어 계속 조회할 수 있습니다.";
+      if (!window.confirm(warnMsg)) return;
+      d.deletedAt = new Date().toISOString();
+      d.deletedBy = currentStaff ? currentStaff.authUserId : null;
+      saveState();
+      logAudit("dealer.delete", "dealers", d.id, d.code + " " + d.name, null);
+      route();
+    });
+  });
+}
+function renderDealerTrash() {
+  var list = deletedDealers();
+  var rows = list.map(function (d) {
+    return '<tr>' +
+      '<td>' + esc(d.code) + '</td>' +
+      '<td>' + esc(d.name) + '</td>' +
+      '<td>' + esc(d.contactName) + '</td>' +
+      '<td>' + esc(d.slug) + '.h2va25.com</td>' +
+      '<td>' + (d.deletedAt ? fmtDate(d.deletedAt) : "-") + '</td>' +
+      '<td><button type="button" class="restore-dealer" data-id="' + d.id + '">복구</button></td>' +
+    '</tr>';
+  }).join("") || '<tr><td colspan="6" style="color:#6b7280;">휴지통이 비어 있습니다.</td></tr>';
+  return '' +
+    renderDealerTabs("dealer-trash") +
+    '<ul class="header-notes subtab-notes">' +
+      '<li>삭제한 대리점이 여기에 보관됩니다. "복구"를 누르면 목록으로 돌아가고 포털 로그인·판매몰 이용이 즉시 재개됩니다(활성/비활성 상태는 삭제 전 그대로 복원됩니다).</li>' +
+      '<li>이미 발생한 주문·정산 기록은 대리점의 삭제·복구 여부와 무관하게 항상 그대로 보존됩니다.</li>' +
+    '</ul>' +
+    '<div class="card">' +
+    '<div class="table-wrap"><table><thead><tr><th>코드</th><th>상호명</th><th>담당자</th><th>전용 링크</th><th>삭제일시</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '</div>';
+}
+function mountDealerTrash() {
+  document.querySelectorAll(".restore-dealer").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = Number(btn.getAttribute("data-id"));
+      var d = dealerById(id);
+      if (!d) return;
+      d.deletedAt = null;
+      d.deletedBy = null;
+      saveState();
+      logAudit("dealer.restore", "dealers", d.id, d.code + " " + d.name, null);
+      route();
+    });
+  });
+}
 
 function renderDealerNew() {
   return '' +
@@ -3273,7 +3369,7 @@ function renderDealerNew() {
       '<div class="field"><label>상호명</label><input name="name" required></div>' +
       '<div class="field"><label>담당자명</label><input name="contactName"></div>' +
       '<div class="field"><label>연락처</label><input name="phone" placeholder="010-0000-0000"></div>' +
-      '<div class="field"><label>대리점 홈페이지 주소 입력</label><input name="slug" placeholder="대리점.h2va25.com" required></div>' +
+      '<div class="field"><label>전용 링크(슬러그)</label><input name="slug" placeholder="예: d104 (영문 소문자/숫자, .h2va25.com은 자동으로 붙습니다)" required></div>' +
       '<div class="field"><label>로그인 이메일</label><input name="loginEmail" type="email" required></div>' +
       '<div class="field"><label>로그인 이메일 확인(재입력)</label><input name="loginEmailConfirm" type="email" required></div>' +
       '<div class="field"><label>초기 비밀번호</label><input name="password" type="password" minlength="4" required></div>' +
@@ -3305,9 +3401,26 @@ function mountDealerNew() {
       errorEl.style.display = "block";
       return;
     }
+    var code = (fd.get("code") || "").trim();
+    var slug = normalizeDealerSlug(fd.get("slug"));
+    if (!slug) {
+      errorEl.textContent = "전용 링크(슬러그)를 입력해 주세요.";
+      errorEl.style.display = "block";
+      return;
+    }
+    if (activeDealers().some(function (d) { return d.code === code; })) {
+      errorEl.textContent = "이미 사용 중인 대리점 코드입니다.";
+      errorEl.style.display = "block";
+      return;
+    }
+    if (activeDealers().some(function (d) { return d.slug === slug; })) {
+      errorEl.textContent = "이미 사용 중인 전용 링크입니다.";
+      errorEl.style.display = "block";
+      return;
+    }
     var newDealer = {
-      id: nextId(state.dealers), code: fd.get("code"), name: fd.get("name"), contactName: fd.get("contactName") || "",
-      phone: fd.get("phone") || "", slug: fd.get("slug"), loginEmail: email, password: password, active: true
+      id: nextId(state.dealers), code: code, name: fd.get("name"), contactName: fd.get("contactName") || "",
+      phone: fd.get("phone") || "", slug: slug, loginEmail: email, password: password, active: true
     };
     state.dealers.push(newDealer);
     // 대리점이 포털에서 먼저 가입 신청을 하지 않아도, 본사가 바로 등록하면서 몰 구성 페이지 링크를 이메일로 발송하는 경로.
@@ -3391,12 +3504,12 @@ function wireDealerAppModal() {
       var slugInput = document.querySelector('.dealer-app-slug[data-app-id="' + id + '"]');
       var errEl = document.querySelector('.dealer-app-error[data-app-id="' + id + '"]');
       var code = codeInput.value.trim();
-      var slug = slugInput.value.trim();
+      var slug = normalizeDealerSlug(slugInput.value);
       errEl.style.display = "none";
       if (!code) { errEl.textContent = "대리점 코드를 입력해 주세요."; errEl.style.display = "block"; return; }
       if (!slug) { errEl.textContent = "전용 링크(슬러그)를 입력해 주세요."; errEl.style.display = "block"; return; }
-      if (state.dealers.some(function (d) { return d.code === code; })) { errEl.textContent = "이미 사용 중인 대리점 코드입니다."; errEl.style.display = "block"; return; }
-      if (state.dealers.some(function (d) { return d.slug === slug; })) { errEl.textContent = "이미 사용 중인 전용 링크입니다."; errEl.style.display = "block"; return; }
+      if (activeDealers().some(function (d) { return d.code === code; })) { errEl.textContent = "이미 사용 중인 대리점 코드입니다."; errEl.style.display = "block"; return; }
+      if (activeDealers().some(function (d) { return d.slug === slug; })) { errEl.textContent = "이미 사용 중인 전용 링크입니다."; errEl.style.display = "block"; return; }
       var newDealer = {
         id: nextId(state.dealers), code: code, name: app.name, contactName: app.contactName || "",
         phone: app.phone || "", slug: slug, loginEmail: app.loginEmail, password: app.password, active: true
@@ -3449,8 +3562,8 @@ function checkAutoPopupDealerApplications() {
 var dealerSettingsSelectedId = null;
 function renderDealerSettings(id) {
   if (id != null) dealerSettingsSelectedId = id;
-  if (dealerSettingsSelectedId == null || !dealerById(dealerSettingsSelectedId)) {
-    dealerSettingsSelectedId = state.dealers.length ? state.dealers[0].id : null;
+  if (dealerSettingsSelectedId == null || !dealerById(dealerSettingsSelectedId) || !!dealerById(dealerSettingsSelectedId).deletedAt) {
+    dealerSettingsSelectedId = activeDealers().length ? activeDealers()[0].id : null;
   }
 
   if (dealerSettingsSelectedId == null) {
@@ -3460,7 +3573,7 @@ function renderDealerSettings(id) {
   }
 
   var d = dealerById(dealerSettingsSelectedId);
-  var dealerOptions = state.dealers.map(function (dl) {
+  var dealerOptions = activeDealers().map(function (dl) {
     return '<option value="' + dl.id + '" ' + (dl.id === dealerSettingsSelectedId ? "selected" : "") + '>' + esc(dl.code) + ' ' + esc(dl.name) + '</option>';
   }).join("");
 
@@ -3483,7 +3596,14 @@ function renderDealerSettings(id) {
     (dealerNewSuccessBanner ? '<div class="banner success">' + esc(dealerNewSuccessBanner) + '</div>' : '') +
     '<div class="card"><h3>' + esc(d.name) + ' (' + esc(d.code) + ')</h3>' +
     '<div class="form-row"><div class="field"><label>대리점 선택</label><select id="dealer-settings-select">' + dealerOptions + '</select></div></div>' +
-    '<p class="hint">전용 링크: ' + esc(d.slug) + '.h2va25.com · 담당자 ' + esc(d.contactName) + ' · ' + esc(d.phone) + ' · 로그인 ' + esc(d.loginEmail) + '</p>' +
+    '<p class="hint">담당자 ' + esc(d.contactName) + ' · ' + esc(d.phone) + ' · 로그인 ' + esc(d.loginEmail) + '</p>' +
+    '<form id="dealer-slug-form" class="form-row" style="align-items:flex-end;">' +
+      '<div class="field"><label>전용 링크(슬러그)</label><input name="slug" value="' + esc(d.slug) + '" placeholder="예: d104" required></div>' +
+      '<div class="hint" style="align-self:center;">.h2va25.com</div>' +
+      '<button type="submit">전용 링크 저장</button>' +
+    '</form>' +
+    '<p class="hint" id="dealer-slug-error" style="display:none;color:#b91c1c;"></p>' +
+    '<p class="hint">현재 몰 주소: ' + esc(d.slug) + '.h2va25.com <a href="#shop-' + d.id + '" style="font-size:12px;">(몰 보기)</a></p>' +
     '<form id="dealer-active-form">' +
     '<label><input type="checkbox" name="active" ' + (d.active ? "checked" : "") + '> 활성 상태(체크 해제 시 비활성화)</label> ' +
     '<button type="submit">상태 저장</button></form></div>' +
@@ -3511,6 +3631,32 @@ function mountDealerSettings() {
   var selectEl = document.getElementById("dealer-settings-select");
   if (selectEl) selectEl.addEventListener("change", function () {
     location.hash = "#dealer-settings-" + selectEl.value;
+  });
+
+  var slugForm = document.getElementById("dealer-slug-form");
+  if (slugForm) slugForm.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var errorEl = document.getElementById("dealer-slug-error");
+    errorEl.style.display = "none";
+    var d = dealerById(dealerSettingsSelectedId);
+    var newSlug = normalizeDealerSlug(new FormData(slugForm).get("slug"));
+    if (!newSlug) {
+      errorEl.textContent = "전용 링크(슬러그)를 입력해 주세요.";
+      errorEl.style.display = "block";
+      return;
+    }
+    if (activeDealers().some(function (dl) { return dl.id !== d.id && dl.slug === newSlug; })) {
+      errorEl.textContent = "이미 사용 중인 전용 링크입니다.";
+      errorEl.style.display = "block";
+      return;
+    }
+    if (newSlug !== d.slug) {
+      var oldSlug = d.slug;
+      d.slug = newSlug;
+      saveState();
+      logAudit("dealer.slug_change", "dealers", d.id, d.code + " " + d.name, oldSlug + " → " + newSlug);
+    }
+    route();
   });
 
   var activeForm = document.getElementById("dealer-active-form");
@@ -3700,9 +3846,13 @@ function mountPortalLogin() {
     var email = (fd.get("email") || "").trim().toLowerCase();
     var password = fd.get("password") || "";
     var d = state.dealers.find(function (x) { return (x.loginEmail || "").toLowerCase() === email; });
-    if (d && d.password === password) {
+    if (d && d.password === password && isDealerUsable(d.id)) {
       portalLoginError = "";
       location.hash = "#portal-" + d.id + "-dashboard";
+    } else if (d && d.password === password) {
+      // 이메일/비밀번호는 맞지만 비활성화되었거나 삭제된 대리점 — 계정 자체는 맞다는 걸 알려줘야 헷갈리지 않는다.
+      portalLoginError = "이 계정은 현재 이용이 제한되어 있습니다. 본사에 문의해 주세요.";
+      route();
     } else {
       portalLoginError = "이메일 또는 비밀번호가 일치하지 않습니다.";
       route();
@@ -3793,7 +3943,7 @@ function mountPortalSignup() {
       errorEl.style.display = "block";
       return;
     }
-    var dupDealer = state.dealers.some(function (d) { return (d.loginEmail || "").toLowerCase() === emailLower; });
+    var dupDealer = activeDealers().some(function (d) { return (d.loginEmail || "").toLowerCase() === emailLower; });
     var dupApp = state.dealerApplications.some(function (a) { return a.status === "PENDING" && (a.loginEmail || "").toLowerCase() === emailLower; });
     if (dupDealer || dupApp) {
       errorEl.textContent = "이미 등록되었거나 승인 대기 중인 이메일입니다.";
@@ -4400,7 +4550,7 @@ function renderSettlementSummary(result, openedStockRevenue) {
 
 function renderSettlements() {
   var period = defaultPeriod();
-  var dealerOptions = state.dealers.map(function (d) { return '<option value="' + d.id + '" ' + (settlementBatchDealerId === String(d.id) ? "selected" : "") + '>' + esc(d.code) + ' ' + esc(d.name) + '</option>'; }).join("");
+  var dealerOptions = activeDealers().map(function (d) { return '<option value="' + d.id + '" ' + (settlementBatchDealerId === String(d.id) ? "selected" : "") + '>' + esc(d.code) + ' ' + esc(d.name) + '</option>'; }).join("");
   var historyFiltered = state.settlements.filter(function (s) {
     return !settlementHistoryFilterDealerId || s.dealerId === Number(settlementHistoryFilterDealerId);
   });
@@ -4578,11 +4728,11 @@ var notiSelectedDealers = {}; // { dealerId: true } - "특정 대리점" 대상�
 var notiDealerSearch = "";
 function renderNotiDealerChecklist() {
   var q = notiDealerSearch.trim().toLowerCase();
-  var list = state.dealers.filter(function (d) {
+  var list = activeDealers().filter(function (d) {
     if (!q) return true;
     return (d.code + " " + d.name).toLowerCase().indexOf(q) !== -1;
   });
-  var allChecked = state.dealers.length > 0 && state.dealers.every(function (d) { return !!notiSelectedDealers[d.id]; });
+  var allChecked = activeDealers().length > 0 && activeDealers().every(function (d) { return !!notiSelectedDealers[d.id]; });
   var selectAllRow = '<label class="noti-dealer-select-all-row"><input type="checkbox" id="noti-dealer-select-all-chk" ' + (allChecked ? "checked" : "") + '> <strong>전체 선택</strong></label><div class="divider" style="margin:8px 0;"></div>';
   if (!list.length) return selectAllRow + '<p class="hint">검색 결과가 없습니다.</p>';
   return selectAllRow + list.map(function (d) {
@@ -4646,7 +4796,7 @@ function mountNotifications() {
 
   function syncSelectAllChk() {
     var chk = document.getElementById("noti-dealer-select-all-chk");
-    if (chk) chk.checked = state.dealers.length > 0 && state.dealers.every(function (d) { return !!notiSelectedDealers[d.id]; });
+    if (chk) chk.checked = activeDealers().length > 0 && activeDealers().every(function (d) { return !!notiSelectedDealers[d.id]; });
   }
   function wireChecklist() {
     document.querySelectorAll(".noti-dealer-chk").forEach(function (chk) {
@@ -4657,7 +4807,7 @@ function mountNotifications() {
     });
     var selectAllChk = document.getElementById("noti-dealer-select-all-chk");
     if (selectAllChk) selectAllChk.addEventListener("change", function () {
-      state.dealers.forEach(function (d) { notiSelectedDealers[d.id] = selectAllChk.checked; });
+      activeDealers().forEach(function (d) { notiSelectedDealers[d.id] = selectAllChk.checked; });
       document.getElementById("noti-dealer-checklist").innerHTML = renderNotiDealerChecklist();
       wireChecklist();
     });
@@ -4673,9 +4823,9 @@ function mountNotifications() {
 
   function currentNoticeTargetDealers() {
     var target = document.querySelector('input[name="noti-target"]:checked').value;
-    if (target === "ALL") return state.dealers.slice();
+    if (target === "ALL") return activeDealers().slice();
     var ids = Object.keys(notiSelectedDealers).filter(function (id) { return notiSelectedDealers[id]; }).map(Number);
-    return state.dealers.filter(function (d) { return ids.indexOf(d.id) !== -1; });
+    return activeDealers().filter(function (d) { return ids.indexOf(d.id) !== -1; });
   }
   function copyTextToClipboard(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
