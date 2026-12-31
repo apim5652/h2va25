@@ -530,63 +530,93 @@ function emptyState() {
 }
 
 // ===== 서버(Supabase)로 전체 데이터 저장(동기화) =====
+// 2026-12-31 사고 교훈: 아래 함수들은 예전엔 upsert/delete 실패를 console.error로만 남기고 계속 진행했다.
+// 그래서 상품 1개(코드 중복 등 어떤 이유로든)의 저장이 실패해도 함수가 "성공한 척" 끝까지 실행됐고,
+// 그 상태로 상세 테이블(상품 사진 등)을 "일괄 삭제 후 일괄 재삽입"하다가 실패한 상품 하나 때문에
+// 재삽입 전체가 거부되면서(한 INSERT 문에 여러 행을 한 번에 넣으면 그중 하나라도 실패 시 전체가 취소됨)
+// 이미 삭제된 다른 모든 상품의 사진까지 통째로 사라지는 사고가 났다(실제 발생, 복구 불가 확인됨).
+// 그래서 지금부터는 (1) 실패하면 반드시 throw해서 호출 쪽(saveState)이 실패를 알고 사용자에게 알리고,
+// (2) "삭제 후 재삽입"이 아니라 "재삽입 먼저 → 성공을 확인한 뒤에만 이전 것을 삭제"하는 순서로 바꿔서
+// 재삽입이 실패해도 기존 데이터가 먼저 사라지는 일이 없도록 한다.
 async function syncArray(array, table, toDb) {
   var ids = array.map(function (x) { return x.id; }).filter(function (id) { return id != null; });
   var rows = array.map(toDb);
   if (rows.length > 0) {
     var upsertRes = await supabaseClient.from(table).upsert(rows);
-    if (upsertRes.error) console.error("upsert " + table, upsertRes.error);
+    if (upsertRes.error) throw new Error(table + " 저장 실패: " + upsertRes.error.message);
   }
   var existingRes = await supabaseClient.from(table).select("id");
-  if (!existingRes.error && existingRes.data) {
-    var toDelete = existingRes.data.map(function (r) { return r.id; }).filter(function (id) { return ids.indexOf(id) === -1; });
-    if (toDelete.length > 0) {
-      var delRes = await supabaseClient.from(table).delete().in("id", toDelete);
-      if (delRes.error) console.error("delete " + table, delRes.error);
-    }
+  if (existingRes.error) throw new Error(table + " 조회 실패: " + existingRes.error.message);
+  var toDelete = existingRes.data.map(function (r) { return r.id; }).filter(function (id) { return ids.indexOf(id) === -1; });
+  if (toDelete.length > 0) {
+    var delRes = await supabaseClient.from(table).delete().in("id", toDelete);
+    if (delRes.error) throw new Error(table + " 삭제 실패: " + delRes.error.message);
+  }
+}
+// 상품(products) 저장이 끝난 뒤, 그 아래 딸린 상세 표(사진/세트구성)를 "새 내용 먼저 넣고 → 성공 확인 후 → 이전 것 삭제" 순서로 동기화.
+// product_id가 실제로 products 표에 있어야 하므로(외래키), products 저장이 100% 끝난 뒤에만 이 함수가 실행되어야 한다.
+async function syncProductDetail(table, fkColumn, rowsBuilder) {
+  var ids = state.products.map(function (p) { return p.id; });
+  var oldRes = await supabaseClient.from(table).select("id").in(fkColumn, ids.length ? ids : [-1]);
+  if (oldRes.error) throw new Error(table + " 조회 실패: " + oldRes.error.message);
+  var oldIds = oldRes.data.map(function (r) { return r.id; });
+  var newRows = rowsBuilder();
+  if (newRows.length) {
+    var insRes = await supabaseClient.from(table).insert(newRows);
+    if (insRes.error) throw new Error(table + " 저장 실패: " + insRes.error.message + " (기존 내용은 보존됨)");
+  }
+  if (oldIds.length) {
+    var delRes = await supabaseClient.from(table).delete().in("id", oldIds);
+    if (delRes.error) throw new Error(table + " 기존 항목 정리 실패: " + delRes.error.message);
   }
 }
 async function syncProducts() {
-  var ids = state.products.map(function (p) { return p.id; });
+  // products 본문 저장이 실패하면(예: 상품코드 중복) 아래 사진/세트구성 동기화는 아예 실행하지 않는다.
+  // (실패한 상품의 id로 사진을 넣으려 하면 외래키 오류가 나고, 그 여파로 다른 멀쩡한 상품의 사진까지
+  //  삭제되는 사고로 이어졌던 것이 바로 이 순서를 지키지 않아서였다.)
   await syncArray(state.products, "products", function (p) { return mapFields(p, PRODUCT_MAP); });
-  var imgRows = [];
-  state.products.forEach(function (p) {
-    (p.images || []).forEach(function (url, idx) { imgRows.push({ product_id: p.id, url: url, sort_order: idx }); });
+  await syncProductDetail("product_images", "product_id", function () {
+    var imgRows = [];
+    state.products.forEach(function (p) {
+      (p.images || []).forEach(function (url, idx) { imgRows.push({ product_id: p.id, url: url, sort_order: idx }); });
+    });
+    return imgRows;
   });
-  await supabaseClient.from("product_images").delete().in("product_id", ids.length ? ids : [-1]);
-  if (imgRows.length) {
-    var ir = await supabaseClient.from("product_images").insert(imgRows);
-    if (ir.error) console.error("insert product_images", ir.error);
-  }
-  var setRows = [];
-  state.products.forEach(function (p) {
-    (p.setItems || []).forEach(function (si) { setRows.push({ product_id: p.id, component_product_id: si.productId, qty: si.qty }); });
+  await syncProductDetail("product_set_items", "product_id", function () {
+    var setRows = [];
+    state.products.forEach(function (p) {
+      (p.setItems || []).forEach(function (si) { setRows.push({ product_id: p.id, component_product_id: si.productId, qty: si.qty }); });
+    });
+    return setRows;
   });
-  await supabaseClient.from("product_set_items").delete().in("product_id", ids.length ? ids : [-1]);
-  if (setRows.length) {
-    var sr = await supabaseClient.from("product_set_items").insert(setRows);
-    if (sr.error) console.error("insert product_set_items", sr.error);
-  }
 }
 async function syncOrders() {
-  var ids = state.orders.map(function (o) { return o.id; });
+  // 위 상품과 같은 이유: orders 저장이 실패하면 order_items(상품별 주문 내역)는 건드리지 않는다.
   await syncArray(state.orders, "orders", function (o) { return mapFields(o, ORDER_MAP); });
+  var ids = state.orders.map(function (o) { return o.id; });
+  var oldRes = await supabaseClient.from("order_items").select("id").in("order_id", ids.length ? ids : [-1]);
+  if (oldRes.error) throw new Error("order_items 조회 실패: " + oldRes.error.message);
+  var oldIds = oldRes.data.map(function (r) { return r.id; });
   var itemRows = [];
   state.orders.forEach(function (o) {
     (o.items || []).forEach(function (it) { itemRows.push({ order_id: o.id, product_id: it.productId, qty: it.qty, unit_price: it.unitPrice }); });
   });
-  await supabaseClient.from("order_items").delete().in("order_id", ids.length ? ids : [-1]);
   if (itemRows.length) {
     var ir = await supabaseClient.from("order_items").insert(itemRows);
-    if (ir.error) console.error("insert order_items", ir.error);
+    if (ir.error) throw new Error("order_items 저장 실패: " + ir.error.message + " (기존 내용은 보존됨)");
+  }
+  if (oldIds.length) {
+    var delRes = await supabaseClient.from("order_items").delete().in("id", oldIds);
+    if (delRes.error) throw new Error("order_items 기존 항목 정리 실패: " + delRes.error.message);
   }
 }
 async function syncDealerNoticeDismissals() {
-  await supabaseClient.from("dealer_notice_dismissals").delete().neq("dealer_id", -999999);
+  var delRes = await supabaseClient.from("dealer_notice_dismissals").delete().neq("dealer_id", -999999);
+  if (delRes.error) throw new Error("dealer_notice_dismissals 정리 실패: " + delRes.error.message);
   var rows = state.dealerNoticeDismissals.map(function (x) { return { dealer_id: x.dealerId, notice_id: x.noticeId }; });
   if (rows.length) {
     var r = await supabaseClient.from("dealer_notice_dismissals").insert(rows);
-    if (r.error) console.error("insert dealer_notice_dismissals", r.error);
+    if (r.error) throw new Error("dealer_notice_dismissals 저장 실패: " + r.error.message);
   }
 }
 async function syncShopBanner() {
@@ -597,7 +627,7 @@ async function syncShopBanner() {
     hero_image_mobile_url: b.heroImageMobile || ""
   };
   var r = await supabaseClient.from("shop_banner").upsert(row);
-  if (r.error) console.error("upsert shop_banner", r.error);
+  if (r.error) throw new Error("shop_banner 저장 실패: " + r.error.message);
 }
 async function syncAllToSupabase() {
   // 표마다 서로 다른 표를 다루므로(겹치는 표 없음) 하나씩 순서대로 기다리지 않고 전부 동시에 진행한다.
