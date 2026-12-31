@@ -424,7 +424,11 @@ function unmapFields(row, map) {
   return out;
 }
 var DEALER_MAP = { id: "id", code: "code", name: "name", contactName: "contact_name", phone: "phone", slug: "slug", loginEmail: "login_email", password: "password", active: "active" };
-var PRODUCT_MAP = { id: "id", code: "code", name: "name", listPrice: "list_price", sellingPrice: "selling_price", soldOut: "sold_out", description: "description", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
+// description(상세 설명)은 여기서 뺐다 — 사진이 통째로 base64로 박혀 있어 상품 하나당 많게는 수 MB까지 커지는데,
+// 이 맵은 "상품 목록을 통째로 불러오거나 저장"할 때 쓰이는 공용 경로라 여기 넣으면 상품을 몇 개만 추가해도
+// 화면을 열 때마다/아무 설정이나 저장할 때마다 전부 다시 내려받고 다시 올려보내게 되어 급격히 느려진다.
+// description은 그 상품을 실제로 열람/수정할 때만 따로(아래 ensureProductDescriptionLoaded, 저장은 submit 핸들러에서 개별 update) 다룬다.
+var PRODUCT_MAP = { id: "id", code: "code", name: "name", listPrice: "list_price", sellingPrice: "selling_price", soldOut: "sold_out", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
 var STOCKLOT_MAP = { id: "id", productId: "product_id", qty: "qty", addedAt: "added_at", note: "note", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
 var DEALERPRODUCTCOST_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", cost: "cost", effectiveFrom: "effective_from" };
 var DEALERPRODUCTSELECTION_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", visible: "visible" };
@@ -437,12 +441,32 @@ var DEALERAPP_MAP = { id: "id", name: "name", contactName: "contact_name", phone
 
 function productFromDb(row, imageRows, setItemRows) {
   var base = unmapFields(row, PRODUCT_MAP);
+  // description은 products 벌크 조회 쿼리에서 일부러 뺐으므로(위 PRODUCT_MAP 주석 참고) row에 없으면 null(=아직 안 불러옴)로 둔다.
+  // 상품 하나만 따로 불러온 결과(row.description이 실제로 존재)라면 그 값을 그대로 쓴다.
+  base.description = row.description !== undefined ? row.description : null;
   base.images = imageRows.filter(function (i) { return i.product_id === row.id; })
     .sort(function (a, b) { return a.sort_order - b.sort_order; })
     .map(function (i) { return i.url; });
   base.setItems = setItemRows.filter(function (s) { return s.product_id === row.id; })
     .map(function (s) { return { productId: s.component_product_id, qty: s.qty }; });
   return base;
+}
+// 상품 목록/대시보드는 description(상세 설명)을 빼고 불러오므로, 그 상품을 실제로 열람/수정하는 화면에서만
+// 이 함수로 그 상품의 description 하나만 따로 불러온다. p.description이 null이면 "아직 안 불러옴"이라는 뜻.
+var productDescLoading = {};
+async function ensureProductDescriptionLoaded(id) {
+  var p = productById(id);
+  if (!p || p.description !== null || productDescLoading[id]) return;
+  productDescLoading[id] = true;
+  var res = await supabaseClient.from("products").select("description").eq("id", id).maybeSingle();
+  productDescLoading[id] = false;
+  if (res.error) {
+    console.error("상품 상세 설명 조회 실패", id, res.error);
+    return;
+  }
+  var p2 = productById(id);
+  if (p2) p2.description = (res.data && res.data.description) || "";
+  route();
 }
 function orderFromDb(row, itemRows) {
   var base = unmapFields(row, ORDER_MAP);
@@ -461,7 +485,13 @@ async function loadStateFromSupabase() {
   // 전부 동시에 요청을 보내고 한 번에 기다리는 방식으로 바꿔 로딩 속도를 크게 높였다.
   var results = {};
   var fetchResults = await Promise.all(tableNames.map(function (t) {
-    return supabaseClient.from(t).select("*").then(function (res) { return { t: t, res: res }; });
+    // products는 상세 설명(description)에 사진이 base64로 박혀 있어 상품당 수 MB까지 커질 수 있어서,
+    // 목록/대시보드에는 필요 없는 이 큰 컬럼만 빼고 가져온다(= 상품이 쌓일수록 전체 화면이 느려지는 것을 막음).
+    // 실제 상세 설명은 그 상품을 열람/수정할 때 ensureProductDescriptionLoaded()로 그때그때 따로 불러온다.
+    var q = (t === "products")
+      ? supabaseClient.from(t).select("id, code, name, list_price, selling_price, sold_out, type, deleted_at, deleted_by")
+      : supabaseClient.from(t).select("*");
+    return q.then(function (res) { return { t: t, res: res }; });
   }));
   fetchResults.forEach(function (item) {
     if (item.res.error) throw new Error(item.t + " 조회 실패: " + item.res.error.message);
@@ -570,25 +600,45 @@ async function syncShopBanner() {
   if (r.error) console.error("upsert shop_banner", r.error);
 }
 async function syncAllToSupabase() {
-  await syncArray(state.dealers, "dealers", function (d) { return mapFields(d, DEALER_MAP); });
-  await syncProducts();
-  await syncArray(state.stockLots, "stock_lots", function (x) { return mapFields(x, STOCKLOT_MAP); });
-  await syncArray(state.dealerProductCosts, "dealer_product_costs", function (x) { return mapFields(x, DEALERPRODUCTCOST_MAP); });
-  await syncArray(state.dealerProductSelections, "dealer_product_selections", function (x) { return mapFields(x, DEALERPRODUCTSELECTION_MAP); });
-  await syncArray(state.dealerProductSoldOuts, "dealer_product_sold_outs", function (x) { return mapFields(x, DEALERPRODUCTSOLDOUT_MAP); });
-  await syncArray(state.shopCustomers, "shop_customers", function (x) { return mapFields(x, SHOPCUSTOMER_MAP); });
-  await syncOrders();
-  await syncArray(state.settlements, "settlements", function (x) { return mapFields(x, SETTLEMENT_MAP); });
-  await syncArray(state.notifications, "notifications", function (x) { return mapFields(x, NOTIFICATION_MAP); });
-  await syncArray(state.dealerApplications, "dealer_applications", function (x) { return mapFields(x, DEALERAPP_MAP); });
-  await syncDealerNoticeDismissals();
-  await syncShopBanner();
+  // 표마다 서로 다른 표를 다루므로(겹치는 표 없음) 하나씩 순서대로 기다리지 않고 전부 동시에 진행한다.
+  // 예전엔 13개 동작을 순서대로 기다려서(동작당 1~3번 왕복) 저장 한 번에 수십 번 왕복이 쌓였고,
+  // 그 시간 동안 사용자가 새로고침/재접속하면 아직 서버에 도착하지 못한 내용이 통째로 사라지는 사고로 이어졌다.
+  await Promise.all([
+    syncArray(state.dealers, "dealers", function (d) { return mapFields(d, DEALER_MAP); }),
+    syncProducts(),
+    syncArray(state.stockLots, "stock_lots", function (x) { return mapFields(x, STOCKLOT_MAP); }),
+    syncArray(state.dealerProductCosts, "dealer_product_costs", function (x) { return mapFields(x, DEALERPRODUCTCOST_MAP); }),
+    syncArray(state.dealerProductSelections, "dealer_product_selections", function (x) { return mapFields(x, DEALERPRODUCTSELECTION_MAP); }),
+    syncArray(state.dealerProductSoldOuts, "dealer_product_sold_outs", function (x) { return mapFields(x, DEALERPRODUCTSOLDOUT_MAP); }),
+    syncArray(state.shopCustomers, "shop_customers", function (x) { return mapFields(x, SHOPCUSTOMER_MAP); }),
+    syncOrders(),
+    syncArray(state.settlements, "settlements", function (x) { return mapFields(x, SETTLEMENT_MAP); }),
+    syncArray(state.notifications, "notifications", function (x) { return mapFields(x, NOTIFICATION_MAP); }),
+    syncArray(state.dealerApplications, "dealer_applications", function (x) { return mapFields(x, DEALERAPP_MAP); }),
+    syncDealerNoticeDismissals(),
+    syncShopBanner()
+  ]);
 }
+// 저장이 아직 서버에 도착하기 전에 사용자가 새로고침/탭 닫기를 하면 그 내용이 통째로 사라질 수 있어서,
+// 지금 진행 중인 저장이 몇 건인지 세어두고(pendingSaveCount), 0보다 크면 떠나려 할 때 브라우저가 직접 경고하게 한다.
+var pendingSaveCount = 0;
+window.addEventListener("beforeunload", function (e) {
+  if (pendingSaveCount > 0) { e.preventDefault(); e.returnValue = ""; }
+});
+// saveState()는 기존처럼 "결과를 기다리지 않고 바로 호출(fire-and-forget)"하는 곳에서도 그대로 쓸 수 있고,
+// (실패하면 이 함수가 알아서 알림을 띄움) 저장이 끝난 뒤에만 다음 동작(예: 화면 이동)을 하고 싶은 곳에서는
+// `await saveState()`로 완료를 기다릴 수도 있다(이 경우 실패하면 이 함수가 알림을 띄운 뒤 그대로 예외가 던져진다).
 function saveState() {
-  syncAllToSupabase().catch(function (e) {
+  pendingSaveCount++;
+  var p = syncAllToSupabase();
+  p.then(function () {
+    pendingSaveCount = Math.max(0, pendingSaveCount - 1);
+  }, function (e) {
+    pendingSaveCount = Math.max(0, pendingSaveCount - 1);
     console.error("저장 실패", e);
     alert("서버 저장 중 오류가 발생했습니다. 네트워크를 확인하고 다시 시도해주세요.\n(" + e.message + ")");
   });
+  return p;
 }
 
 // 화면 글자 크기 설정은 앱 데이터(state)와 별도로, 이 브라우저에만 저장되는 화면 설정이다.
@@ -1555,6 +1605,10 @@ function renderShopProduct(dealerId, productId) {
   if (!d || !p || !sellable) {
     return renderShopHeader(dealerId) + '<div class="card">판매하지 않는 상품입니다. <a href="#shop-' + dealerId + '">상품 목록으로</a></div>';
   }
+  if (p.description === null) {
+    ensureProductDescriptionLoaded(productId);
+    return renderShopHeader(dealerId) + '<div class="card">불러오는 중입니다...</div>';
+  }
   var discountPct = p.listPrice > p.sellingPrice ? Math.round((1 - p.sellingPrice / p.listPrice) * 100) : 0;
   return '' +
     renderShopHeader(dealerId) +
@@ -2409,6 +2463,10 @@ function renderProductPreview(productId) {
     return '<div class="page-header"><h2>상품 미리보기</h2></div>' +
       '<div class="card">해당 상품을 찾을 수 없습니다(삭제되었을 수 있습니다). <a href="#products">← 상품 목록으로</a></div>';
   }
+  if (p.description === null) {
+    ensureProductDescriptionLoaded(productId);
+    return '<div class="page-header"><h2>상품 미리보기</h2></div><div class="card">상세 설명을 불러오는 중입니다...</div>';
+  }
   var discountPct = p.listPrice > p.sellingPrice ? Math.round((1 - p.sellingPrice / p.listPrice) * 100) : 0;
   var thumb = (p.images && p.images.length)
     ? '<img src="' + p.images[0] + '" alt="' + esc(p.name) + '" style="width:100%;height:100%;object-fit:cover;border-radius:8px;">'
@@ -2598,21 +2656,45 @@ function mountProductNew() {
     var setItems = Object.keys(setItemSelections).map(function (pid) {
       return { productId: Number(pid), qty: setItemSelections[pid] };
     });
+    var newId = nextId(state.products);
+    var description = document.getElementById("rte-editor").innerHTML;
     state.products.push({
-      id: nextId(state.products), code: fd.get("code"), name: fd.get("name"),
+      id: newId, code: fd.get("code"), name: fd.get("name"),
       listPrice: Number(fd.get("listPrice")), sellingPrice: Number(fd.get("sellingPrice")),
       soldOut: false,
-      images: productDraftImages.slice(), description: document.getElementById("rte-editor").innerHTML,
+      images: productDraftImages.slice(), description: description,
       type: type, setItems: type === "SET" ? setItems : []
     });
-    saveState();
-    location.hash = "#products";
+    // 저장이 실제로 서버에 끝까지 반영되기 전에 화면을 옮기면(= 저장이 끝나길 기다리지 않으면),
+    // 그 사이에 사용자가 새로고침/재접속할 경우 방금 등록한 상품이 통째로 사라지는 사고가 났었다.
+    // 그래서 저장이 끝날 때까지 "등록 중..." 버튼을 막아두고, 끝난 뒤에만 목록 화면으로 이동한다.
+    var submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "등록 중..."; }
+    saveState()
+      .then(function () {
+        // description(상세 설명)은 일반 저장 경로에서 일부러 뺐으므로(용량이 커서) 이 상품 하나에만 따로 반영한다.
+        return supabaseClient.from("products").update({ description: description }).eq("id", newId);
+      })
+      .then(function (res) {
+        if (res && res.error) {
+          alert("상세 설명 저장에 실패했습니다: " + res.error.message + "\n(상품 기본 정보는 저장되었습니다. 다시 '수정'에서 저장해주세요.)");
+        }
+        location.hash = "#products";
+      })
+      .catch(function () {
+        // saveState()가 실패하면 이미 자체적으로 알림을 띄우므로 여기서는 화면만 그대로 두고 버튼을 되돌린다.
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "상품 등록"; }
+      });
   });
 }
 
 function renderProductEdit(id) {
   var p = productById(id);
   if (!p) return '<div class="card">상품을 찾을 수 없습니다. <a href="#products">목록으로</a></div>';
+  if (p.description === null) {
+    ensureProductDescriptionLoaded(id);
+    return '<div class="page-header"><h2>상품 수정</h2></div><div class="card">상세 설명을 불러오는 중입니다...</div>';
+  }
   productDraftImages = (p.images || []).slice();
   thumbPendingCount = 0;
   var type = p.type || "SINGLE";
@@ -2679,17 +2761,35 @@ function mountProductEdit(id) {
     var newListPrice = Number(fd.get("listPrice")), newSellingPrice = Number(fd.get("sellingPrice"));
     p.name = fd.get("name"); p.listPrice = newListPrice; p.sellingPrice = newSellingPrice;
     p.images = productDraftImages.slice();
-    p.description = document.getElementById("rte-editor").innerHTML;
+    var description = document.getElementById("rte-editor").innerHTML;
+    p.description = description;
     p.type = type;
     p.setItems = type === "SET" ? setItems : [];
-    saveState();
-    if (oldListPrice !== newListPrice || oldSellingPrice !== newSellingPrice) {
-      logAudit("product.price_change", "products", p.id, p.code + " " + p.name, {
-        before: { listPrice: oldListPrice, sellingPrice: oldSellingPrice },
-        after: { listPrice: newListPrice, sellingPrice: newSellingPrice }
+    // 상품 신규 등록과 같은 이유로, 저장이 서버에 끝까지 반영된 뒤에만 목록 화면으로 이동한다.
+    var submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "저장 중..."; }
+    saveState()
+      .then(function () {
+        // description은 일반 저장 경로에서 빠지므로 이 상품 하나에만 따로 반영한다.
+        return supabaseClient.from("products").update({ description: description }).eq("id", p.id);
+      })
+      .then(function (res) {
+        if (res && res.error) {
+          alert("상세 설명 저장에 실패했습니다: " + res.error.message + "\n(다시 저장을 눌러주세요.)");
+          if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "저장"; }
+          return;
+        }
+        if (oldListPrice !== newListPrice || oldSellingPrice !== newSellingPrice) {
+          logAudit("product.price_change", "products", p.id, p.code + " " + p.name, {
+            before: { listPrice: oldListPrice, sellingPrice: oldSellingPrice },
+            after: { listPrice: newListPrice, sellingPrice: newSellingPrice }
+          });
+        }
+        location.hash = "#products";
+      })
+      .catch(function () {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "저장"; }
       });
-    }
-    location.hash = "#products";
   });
 }
 
