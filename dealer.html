@@ -429,7 +429,7 @@ var DEALER_MAP = { id: "id", code: "code", name: "name", contactName: "contact_n
 // 이 맵은 "상품 목록을 통째로 불러오거나 저장"할 때 쓰이는 공용 경로라 여기 넣으면 상품을 몇 개만 추가해도
 // 화면을 열 때마다/아무 설정이나 저장할 때마다 전부 다시 내려받고 다시 올려보내게 되어 급격히 느려진다.
 // description은 그 상품을 실제로 열람/수정할 때만 따로(아래 ensureProductDescriptionLoaded, 저장은 submit 핸들러에서 개별 update) 다룬다.
-var PRODUCT_MAP = { id: "id", code: "code", name: "name", listPrice: "list_price", sellingPrice: "selling_price", soldOut: "sold_out", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by" };
+var PRODUCT_MAP = { id: "id", code: "code", name: "name", listPrice: "list_price", sellingPrice: "selling_price", soldOut: "sold_out", type: "type", deletedAt: "deleted_at", deletedBy: "deleted_by", minStockToStop: "min_stock_to_stop", sortOrder: "sort_order" };
 var STOCKLOT_MAP = { id: "id", productId: "product_id", qty: "qty", addedAt: "added_at", note: "note", type: "type", unitPrice: "unit_price", deletedAt: "deleted_at", deletedBy: "deleted_by" };
 var DEALERPRODUCTCOST_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", cost: "cost", effectiveFrom: "effective_from" };
 var DEALERPRODUCTSELECTION_MAP = { id: "id", dealerId: "dealer_id", productId: "product_id", visible: "visible" };
@@ -490,7 +490,7 @@ async function loadStateFromSupabase() {
     // 목록/대시보드에는 필요 없는 이 큰 컬럼만 빼고 가져온다(= 상품이 쌓일수록 전체 화면이 느려지는 것을 막음).
     // 실제 상세 설명은 그 상품을 열람/수정할 때 ensureProductDescriptionLoaded()로 그때그때 따로 불러온다.
     var q = (t === "products")
-      ? supabaseClient.from(t).select("id, code, name, list_price, selling_price, sold_out, type, deleted_at, deleted_by")
+      ? supabaseClient.from(t).select("id, code, name, list_price, selling_price, sold_out, type, deleted_at, deleted_by, min_stock_to_stop, sort_order")
       : supabaseClient.from(t).select("*");
     return q.then(function (res) { return { t: t, res: res }; });
   }));
@@ -753,7 +753,15 @@ function logAudit(action, targetType, targetId, targetLabel, detail) {
 }
 // 소프트 삭제(휴지통) 적용 대상: 상품 / 재고 Lot. deletedAt이 있으면 "휴지통"에 있는 것으로 취급하고
 // 화면에는(목록/선택 등) 보이지 않지만, 과거 주문·이력에서는 여전히 이름을 찾아 보여줄 수 있도록 실제로는 지우지 않는다.
-function activeProducts() { return state.products.filter(function (p) { return !p.deletedAt; }); }
+// 삭제되지 않은 상품을 진열 순서(sortOrder, 본사 상품관리의 ▲▼ 순서 변경 결과)대로 반환한다.
+// sortOrder가 아직 없는(이전 데이터) 상품은 id 순서를 그대로 쓴다.
+function activeProducts() {
+  return state.products.filter(function (p) { return !p.deletedAt; }).sort(function (a, b) {
+    var oa = a.sortOrder != null ? a.sortOrder : a.id;
+    var ob = b.sortOrder != null ? b.sortOrder : b.id;
+    return oa - ob;
+  });
+}
 function deletedProducts() { return state.products.filter(function (p) { return !!p.deletedAt; }); }
 function activeStockLots() { return state.stockLots.filter(function (l) { return !l.deletedAt; }); }
 function deletedStockLots() { return state.stockLots.filter(function (l) { return !!l.deletedAt; }); }
@@ -890,9 +898,20 @@ function lotsForProduct(productId) {
 function dealerSoldOutEntriesFor(productId) {
   return state.dealerProductSoldOuts.filter(function (x) { return x.productId === productId; });
 }
-function isSoldOutForDealer(dealerId, productId) {
+// "판매 중지할 최소 재고 수량"(상품별 설정)에 도달해 자동으로 품절 취급되는 상태인지 판정.
+// 설정이 없으면(null) 자동 중지 없음. 재고가 다시 늘어 기준보다 많아지면 자동으로 false로 돌아온다(자동 재개).
+function isAutoStoppedByStock(productId) {
   var p = productById(productId);
-  if (p && p.soldOut) return true;
+  if (!p || p.minStockToStop == null) return false;
+  return stockOf(productId) <= p.minStockToStop;
+}
+// 본사 기준 품절 여부(모든 대리점 몰 + 본사 직영몰에 공통 적용) — 수동 "품절" 체크, 또는 최소 재고 수량 자동 중지 중 하나라도 해당하면 품절.
+function isGloballySoldOut(productId) {
+  var p = productById(productId);
+  return !!(p && p.soldOut) || isAutoStoppedByStock(productId);
+}
+function isSoldOutForDealer(dealerId, productId) {
+  if (isGloballySoldOut(productId)) return true;
   return state.dealerProductSoldOuts.some(function (x) { return x.dealerId === dealerId && x.productId === productId; });
 }
 
@@ -1158,11 +1177,13 @@ function renderInventoryStatus() {
     var lots = lotsForProduct(p.id);
     var lastChanged = lots.length ? esc(lots[0].addedAt) : "-";
     var opened = openedStockOf(p.id);
+    var stopped = isAutoStoppedByStock(p.id);
     return '<tr>' +
       '<td>' + esc(p.code) + '</td>' +
       '<td>' + esc(p.name) + (p.type === "SET" ? ' <span class="badge info">세트</span>' : '') + '</td>' +
-      '<td>' + stockOf(p.id).toLocaleString("ko-KR") + '</td>' +
+      '<td>' + stockOf(p.id).toLocaleString("ko-KR") + (stopped ? ' <span class="badge warn">판매 중지(재고부족)</span>' : '') + '</td>' +
       '<td>' + (opened > 0 ? '<span class="badge warn">' + opened.toLocaleString("ko-KR") + '</span>' : '0') + '</td>' +
+      '<td><input type="number" min="0" class="min-stock-input" data-pid="' + p.id + '" value="' + (p.minStockToStop != null ? p.minStockToStop : "") + '" placeholder="미설정" style="width:90px;"></td>' +
       '<td>' + lastChanged + '</td>' +
     '</tr>';
   }).join("");
@@ -1172,12 +1193,38 @@ function renderInventoryStatus() {
     '<ul class="header-notes subtab-notes">' +
       '<li>"개봉 재고"는 반품 중 포장을 개봉해 정상가로는 재판매할 수 없는 상품을 따로 모아둔 수량으로, "정상 재고"에는 포함되지 않습니다(폐기된 게 아니라 할인 판매하거나 재포장해서 정상 재고로 되돌릴 수 있는 자산입니다).</li>' +
       '<li>개봉 재고를 할인 판매·폐기로 소진하거나 재포장해서 정상 재고로 되돌리려면 "입고 및 수정" 탭의 "개봉 재고 관리"를 이용하세요.</li>' +
+      '<li>"판매 중지할 최소 재고 수량"을 설정하면, 정상 재고가 그 수량 이하로 떨어지는 순간 모든 대리점 몰과 본사 직영몰에서 자동으로 판매가 중지되고, 재고가 다시 그 수량보다 많아지면 자동으로 판매가 재개됩니다. 비워두면 자동 중지를 쓰지 않습니다(상품 관리 &gt; 품절 처리의 수동 품절과는 별개로 같이 적용됩니다).</li>' +
     '</ul>' +
     '<div class="card"><h3>상품별 재고 현황</h3>' +
-    '<div class="table-wrap"><table><thead><tr><th>코드</th><th>상품명</th><th>정상 재고</th><th>개봉 재고(할인 전용)</th><th>최근 변동일</th></tr></thead><tbody>' + summaryRows + '</tbody></table></div>' +
+    '<form id="min-stock-form">' +
+    '<div class="table-wrap"><table><thead><tr><th>코드</th><th>상품명</th><th>정상 재고</th><th>개봉 재고(할인 전용)</th><th>판매 중지할 최소 재고 수량</th><th>최근 변동일</th></tr></thead><tbody>' + summaryRows + '</tbody></table></div>' +
+    '<div style="margin-top:14px;"><button type="submit">최소 재고 수량 저장</button></div>' +
+    '</form>' +
     '</div>';
 }
-function mountInventoryStatus() {}
+function mountInventoryStatus() {
+  var form = document.getElementById("min-stock-form");
+  if (!form) return;
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    form.querySelectorAll(".min-stock-input").forEach(function (inp) {
+      var p = productById(Number(inp.getAttribute("data-pid")));
+      if (!p) return;
+      var raw = inp.value.trim();
+      p.minStockToStop = raw === "" ? null : Math.max(0, Math.floor(Number(raw)));
+    });
+    saveState();
+    route();
+    var card = document.querySelector("#main .card");
+    if (card) {
+      var b = document.createElement("div");
+      b.className = "banner success";
+      b.style.marginTop = "14px";
+      b.textContent = "저장되었습니다.";
+      card.appendChild(b);
+    }
+  });
+}
 
 function renderInventoryIn() {
   var productOptions = productOptionsHtml();
@@ -1936,8 +1983,18 @@ function mountShopCheckout(dealerId) {
   if (!form) return;
   form.addEventListener("submit", function (e) {
     e.preventDefault();
-    var fd = new FormData(form);
     var cart = shopCartFor(dealerId);
+    // 장바구니에 담아둔 뒤 품절(수동 전체/특정 대리점 품절, 또는 최소 재고 수량 도달로 인한 자동 품절) 처리된 상품이 있으면
+    // 결제 직전에 다시 한 번 막는다. 상품 상세 페이지 진입 시점에만 확인하면, 담아둔 사이에 품절된 경우를 놓칠 수 있기 때문.
+    var sellableIds = shopSellableProducts(dealerId).map(function (p) { return p.id; });
+    var unavailableNames = cart.filter(function (c) { return sellableIds.indexOf(c.productId) === -1; })
+      .map(function (c) { var p = productById(c.productId); return p ? p.name : "상품"; });
+    if (unavailableNames.length) {
+      alert("다음 상품은 품절되어 주문할 수 없습니다: " + unavailableNames.join(", ") + "\n장바구니에서 확인해 주세요.");
+      location.hash = "#shop-" + dealerId + "-cart";
+      return;
+    }
+    var fd = new FormData(form);
     var items = cart.map(function (c) {
       var p = productById(c.productId);
       return { productId: c.productId, qty: c.qty, unitPrice: p ? p.sellingPrice : 0 };
@@ -2296,7 +2353,7 @@ function renderDashboard() {
   var dealerCount = state.dealers.length;
   var activeDealerCount = state.dealers.filter(function (d) { return d.active; }).length;
   var productCount = activeProducts().length;
-  var soldOutCount = activeProducts().filter(function (p) { return p.soldOut; }).length;
+  var soldOutCount = activeProducts().filter(function (p) { return isGloballySoldOut(p.id); }).length;
   var pendingOrders = state.orders.filter(function (o) { return o.shippingStatus !== "DELIVERED"; }).length;
   var totalRevenue = state.orders.reduce(function (s, o) { return s + o.totalAmount; }, 0);
   var totalSettled = state.settlements.reduce(function (s, x) { return s + x.amount; }, 0);
@@ -2640,7 +2697,8 @@ function productListThumbHtml(p) {
 function renderProducts() {
   var list = activeProducts();
   var rows = list.map(function (p, idx) {
-    var statusBadge = p.soldOut ? '<span class="badge warn">품절(전체)</span>'
+    var statusBadge = p.soldOut ? '<span class="badge warn">품절(수동)</span>'
+      : isAutoStoppedByStock(p.id) ? '<span class="badge warn">품절(재고부족)</span>'
       : (dealerSoldOutEntriesFor(p.id).length ? '<span class="badge warn">일부 대리점 품절</span>' : '<span class="badge ok">판매중</span>');
     var isFirst = idx === 0, isLast = idx === list.length - 1;
     return '<tr>' +
@@ -2734,11 +2792,12 @@ function mountProducts() {
     if (idx < 0) return;
     var swapIdx = dir === "up" ? idx - 1 : idx + 1;
     if (swapIdx < 0 || swapIdx >= list.length) return;
-    var realIdxA = state.products.findIndex(function (x) { return x.id === list[idx].id; });
-    var realIdxB = state.products.findIndex(function (x) { return x.id === list[swapIdx].id; });
-    var tmp = state.products[realIdxA];
-    state.products[realIdxA] = state.products[realIdxB];
-    state.products[realIdxB] = tmp;
+    var a = list[idx], b = list[swapIdx];
+    // 진열 순서는 sortOrder 값으로 저장된다(DB 컬럼). 아직 값이 없던 상품은 지금 보이는 순서(=id)를 채워 넣은 뒤 서로 맞바꾼다.
+    var orderA = a.sortOrder != null ? a.sortOrder : a.id;
+    var orderB = b.sortOrder != null ? b.sortOrder : b.id;
+    a.sortOrder = orderB;
+    b.sortOrder = orderA;
     saveState();
     route();
   }
@@ -3411,7 +3470,7 @@ function renderDealerSettings(id) {
     var exposureBadge = (sel && sel.visible) ? '<span class="badge ok">선택됨</span>' : '<span class="badge muted">미선택</span>';
     return '<tr>' +
       '<td>' + exposureBadge + '</td>' +
-      '<td>' + esc(p.code) + (p.soldOut ? ' <span class="badge warn">품절</span>' : '') + '</td>' +
+      '<td>' + esc(p.code) + (isGloballySoldOut(p.id) ? ' <span class="badge warn">품절</span>' : '') + '</td>' +
       '<td>' + esc(p.name) + '</td>' +
       '<td>' + won(p.sellingPrice) + '</td>' +
       '<td><input type="number" class="cost-input" data-pid="' + p.id + '" value="' + (cost != null ? cost : "") + '" style="min-width:110px"></td>' +
@@ -3769,7 +3828,7 @@ function renderPortalMall(dealerId) {
     var cost = latestCostAny(d.id, p.id);
     return '<tr>' +
       '<td><input type="checkbox" class="portal-sel-visible" data-pid="' + p.id + '" ' + (sel && sel.visible ? "checked" : "") + '></td>' +
-      '<td>' + esc(p.code) + (p.soldOut ? ' <span class="badge warn">본사 품절</span>' : '') + '</td>' +
+      '<td>' + esc(p.code) + (isGloballySoldOut(p.id) ? ' <span class="badge warn">본사 품절</span>' : '') + '</td>' +
       '<td>' + esc(p.name) + (p.type === "SET" ? ' <span class="badge info">세트</span>' : '') + '</td>' +
       '<td>' + won(p.sellingPrice) + '</td>' +
       '<td>' + (cost != null ? won(cost) : '<span class="hint">미설정</span>') + '</td>' +
