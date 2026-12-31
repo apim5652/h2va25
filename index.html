@@ -2653,13 +2653,29 @@ function mountProductNew() {
     }
     var fd = new FormData(form);
     var type = fd.get("product-type") || "SINGLE";
+    var code = fd.get("code");
+    // 이미 사용 중인(삭제되지 않은) 상품코드와 겹치면 서버 저장이 실패하므로, 보내기 전에 먼저 걸러낸다.
+    // (휴지통에 있는 상품의 코드는 재사용 가능 — DB에 deleted_at이 NULL인 상품끼리만 코드 중복을 막도록 되어 있음)
+    var dupActive = state.products.filter(function (p) { return !p.deletedAt && p.code === code; })[0];
+    if (dupActive) {
+      alert("이미 사용 중인 상품코드입니다: \"" + code + "\" (" + dupActive.name + ")\n다른 코드를 입력해주세요.");
+      return;
+    }
+    var dupTrashed = state.products.filter(function (p) { return p.deletedAt && p.code === code; })[0];
+    if (dupTrashed && !window.confirm(
+      "\"" + code + "\" 코드는 휴지통에 있는 상품(\"" + dupTrashed.name + "\")이 이미 사용했던 코드입니다.\n" +
+      "휴지통 상품과는 별개의 새 상품으로 등록됩니다. 계속 등록하시겠습니까?\n" +
+      "(휴지통에서 그 상품을 복구하려면 여기서 취소하고 \"휴지통\" 탭을 이용해주세요.)"
+    )) {
+      return;
+    }
     var setItems = Object.keys(setItemSelections).map(function (pid) {
       return { productId: Number(pid), qty: setItemSelections[pid] };
     });
     var newId = nextId(state.products);
     var description = document.getElementById("rte-editor").innerHTML;
     state.products.push({
-      id: newId, code: fd.get("code"), name: fd.get("name"),
+      id: newId, code: code, name: fd.get("name"),
       listPrice: Number(fd.get("listPrice")), sellingPrice: Number(fd.get("sellingPrice")),
       soldOut: false,
       images: productDraftImages.slice(), description: description,
@@ -2682,8 +2698,13 @@ function mountProductNew() {
         location.hash = "#products";
       })
       .catch(function () {
-        // saveState()가 실패하면 이미 자체적으로 알림을 띄우므로 여기서는 화면만 그대로 두고 버튼을 되돌린다.
+        // 서버 저장이 끝내 실패하면(실패 알림은 saveState() 내부에서 이미 띄움), 화면에만 보이고
+        // 실제로는 저장 안 된 "유령 상품"이 남지 않도록 방금 메모리에 추가했던 항목을 되돌린다
+        // (새로고침 전까지도 목록/재고관리 등에 잘못 보이는 걸 방지).
+        var idx = state.products.indexOf(state.products.filter(function (p) { return p.id === newId; })[0]);
+        if (idx !== -1) state.products.splice(idx, 1);
         if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = "상품 등록"; }
+        route();
       });
   });
 }
